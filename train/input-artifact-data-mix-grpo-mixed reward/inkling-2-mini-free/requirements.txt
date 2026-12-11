@@ -1,0 +1,8 @@
+tinker-cookbook==0.7.0
+huggingface-hub>=0.34.0
+safetensors>=0.4.5
+pyrage>=1.2.1
+numpy>=1.24.0
+ftfy>=6.0
+rapidfuzz>=3.0.0
+scipy>=1.11.0
