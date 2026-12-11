@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from typing import Callable, List, Optional, Tuple
 
@@ -41,7 +42,7 @@ def normalize_text(text) -> str:
     return text.strip()
 
 
-_PAREN_RE = re.compile(r"\(([^)]+)\)")
+_PAREN_RE = re.compile(r"[(\uff08]([^)\uff09]+)[)\uff09]")
 _TOKEN_SPLIT_RE = re.compile(r"[\s/\-,]+")
 _CONTAINMENT_FLOOR = 0.45
 
@@ -73,20 +74,46 @@ def _token_containment(shorter: str, longer: str) -> float:
 _ACRONYM_STOPWORDS = {
     "of", "for", "the", "and", "in", "on", "at", "to", "a", "an", "by", "with",
     "de", "del", "la", "el", "los", "las", "y", "e", "da", "do", "dos", "das",
-    "du", "des", "le", "les", "der", "die", "das", "und", "von", "fur", "für",
+    "du", "des", "le", "les", "der", "die", "und", "von", "fur", "für",
     "per", "il", "lo", "gli", "i", "della", "delle", "au", "aux", "et",
-    "l", "d", "o", "na", "no",
+    "l", "d", "o", "na", "no", "ve", "w", "z", "ze", "v", "pro", "od", "za", "s", "k",
+    "и", "по", "для", "в", "на", "при", "от", "из", "к", "о", "об", "с", "со", "у",
 }
-_ACR_WORD_RE = re.compile(r"[A-Za-zÀ-ÿ0-9]+")
+_ACR_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 def _alnum_upper(s: str) -> str:
-    return re.sub(r"[^A-Za-z0-9]", "", s).upper()
+    return "".join(ch for ch in unicodedata.normalize("NFKC", s) if ch.isalnum()).upper()
+
+
+def _is_cjk_char(ch: str) -> bool:
+    o = ord(ch)
+    return (
+        0x4E00 <= o <= 0x9FFF
+        or 0x3400 <= o <= 0x4DBF
+        or 0x3040 <= o <= 0x30FF
+    )
+
+
+def _cjk_abbreviation_match(shorter: str, longer: str) -> bool:
+    """Match CJK institutional abbreviations like 厚労省 ↔ 厚生労働省 or 科技部 ↔ 科学技术部."""
+    s_clean = "".join(ch for ch in shorter if not ch.isspace())
+    l_clean = "".join(ch for ch in longer if not ch.isspace())
+    if len(s_clean) < 2 or len(s_clean) >= len(l_clean):
+        return False
+    if not all(_is_cjk_char(ch) for ch in s_clean):
+        return False
+    if s_clean[0] != l_clean[0]:
+        return False
+    if len(s_clean) / len(l_clean) < _CONTAINMENT_FLOOR:
+        return False
+    it = iter(l_clean)
+    return all(ch in it for ch in s_clean)
 
 
 def _generate_acronyms(expansion: str) -> set:
     """Candidate acronyms from an expansion's word initials (content / all / capitalized)."""
-    words = _ACR_WORD_RE.findall(expansion)
+    words = _ACR_WORD_RE.findall(unicodedata.normalize("NFKC", expansion))
     if not words:
         return set()
     cands = set()
@@ -145,8 +172,13 @@ def similarity(a: str, b: str) -> float:
     if containment >= 1.0 and len_ratio >= _CONTAINMENT_FLOOR:
         return max(token_sort, 0.85)
 
+    # CJK institutional abbreviation: "厚労省" ↔ "厚生労働省", "科技部" ↔ "科学技术部"
+    if _cjk_abbreviation_match(shorter, longer):
+        return max(token_sort, 0.85)
+
     # Acronym ↔ expansion: shorter is the longer's word-initials ("ERC" ↔
-    # "European Research Council") or an all-caps token in it ("NIH" ↔ "NIH/NCI").
+    # "European Research Council", "РНФ" ↔ "Российский научный фонд") or an
+    # all-caps token in it ("NIH" ↔ "NIH/NCI").
     cand = _alnum_upper(shorter)
     short_is_acronymish = (
         2 <= len(cand) <= 9
@@ -172,9 +204,14 @@ def similarity_strict(a: str, b: str) -> float:
     return fuzz.token_sort_ratio(na, nb) / 100.0
 
 
+_AWARD_ID_PRE_NFKC_RE = re.compile(r"[№#]")
+_AWARD_ID_STRIP_RE = re.compile(r"[\s\-\u2010-\u2015\u2212/]")
+
+
 def normalize_award_id(award_id: str) -> str:
-    aid = award_id.strip().upper()
-    aid = re.sub(r"[\s\-/]", "", aid)
+    aid = _AWARD_ID_PRE_NFKC_RE.sub("", award_id)
+    aid = unicodedata.normalize("NFKC", aid).strip().upper()
+    aid = _AWARD_ID_STRIP_RE.sub("", aid)
     return aid
 
 

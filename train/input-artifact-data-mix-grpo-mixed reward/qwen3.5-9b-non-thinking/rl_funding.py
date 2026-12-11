@@ -44,6 +44,7 @@ if _HAS_TINKER:
         temperature: float = 0.8
         batch_size: int = 16
         group_size: int = 8
+        num_epochs: int = 1
         max_steps: int | None = None
         remove_constant_reward_groups: bool = False  # skip groups with no reward variance (no gradient)
 
@@ -73,8 +74,22 @@ if _HAS_TINKER:
         # Reward shaping
         w_funder: float = 0.50
         w_id_hier: float = 0.40
+        w_scheme: float = 0.0
+        w_title: float = 0.0
         flat_id_weight: float = 0.10
         soft_id_matching: bool = True
+        reward_beta: float = 0.5
+        owner_set_weight: float = 0.0
+        mask_optional_sources: tuple[str, ...] = ()
+        # Validation reward
+        eval_w_funder: float = 0.50
+        eval_w_id_hier: float = 0.50
+        eval_w_scheme: float = 0.0
+        eval_w_title: float = 0.0
+        eval_flat_id_weight: float = 0.0
+        eval_soft_id_matching: bool = False
+        eval_reward_beta: float = 0.5
+        eval_owner_set_weight: float = 0.0
 
     def build_train_config(cli: CLIConfig) -> train.Config:
         log_path = cli.log_path or f"/tmp/tinker-funding-rl/{datetime.now():%Y%m%d_%H%M%S}"
@@ -92,8 +107,21 @@ if _HAS_TINKER:
             seed=cli.seed,
             w_funder=cli.w_funder,
             w_id_hier=cli.w_id_hier,
+            w_scheme=cli.w_scheme,
+            w_title=cli.w_title,
             flat_id_weight=cli.flat_id_weight,
             soft_id_matching=cli.soft_id_matching,
+            reward_beta=cli.reward_beta,
+            owner_set_weight=cli.owner_set_weight,
+            mask_optional_sources=cli.mask_optional_sources,
+            eval_w_funder=cli.eval_w_funder,
+            eval_w_id_hier=cli.eval_w_id_hier,
+            eval_w_scheme=cli.eval_w_scheme,
+            eval_w_title=cli.eval_w_title,
+            eval_flat_id_weight=cli.eval_flat_id_weight,
+            eval_soft_id_matching=cli.eval_soft_id_matching,
+            eval_reward_beta=cli.eval_reward_beta,
+            eval_owner_set_weight=cli.eval_owner_set_weight,
         )
 
         # KL reference: use the SFT checkpoint as anchor
@@ -124,6 +152,7 @@ if _HAS_TINKER:
             loss_fn="importance_sampling",
             eval_every=cli.eval_every,
             save_every=cli.save_every,
+            num_epochs=cli.num_epochs,
             max_steps=cli.max_steps,
             remove_constant_reward_groups=cli.remove_constant_reward_groups,
             load_checkpoint_path=cli.load_checkpoint_path,
