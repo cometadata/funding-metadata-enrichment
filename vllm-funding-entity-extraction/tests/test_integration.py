@@ -1,6 +1,6 @@
-"""Integration test: spins up funding-extract serve and runs a single extraction.
+"""Integration test that runs inkling-extract serve and executes one extraction.
 
-Skipped unless RUN_INTEGRATION=1 in env. Designed for manual / nightly runs;
+Skipped unless RUN_INTEGRATION=1 in env. Designed for manual or nightly GPU runs,
 not for CI.
 """
 
@@ -34,7 +34,7 @@ async def test_serve_then_run_real(tmp_path: Path):
 
     port = _free_port()
     server = subprocess.Popen(
-        ["funding-extract", "serve", "--port", str(port), "--max-model-len", "2048"],
+        ["inkling-extract", "serve", "--port", str(port), "--max-model-len", "8192"],
         stdout=(tmp_path / "serve.log").open("w"),
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -57,6 +57,7 @@ async def test_serve_then_run_real(tmp_path: Path):
             ["This work was supported by NSF grant DMS-1613002."],
             vllm_url=f"http://127.0.0.1:{port}",
             concurrency=1,
+            max_tokens=512,
         )
         assert len(results) == 1
         assert results[0].error is None

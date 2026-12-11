@@ -1,171 +1,728 @@
-"""`funding-extract run` driver: glue between parquet I/O and async extraction."""
+"""Streaming crash-safe Parquet extraction driver with 1-slot CPU prefetch."""
 
 from __future__ import annotations
 
-import asyncio
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+import json
 import logging
-import time
-from dataclasses import dataclass
+import os
 from pathlib import Path
-from typing import Any
+import queue
+import threading
+import time
+from typing import Any, Iterator, Sequence
 
-import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .extract import extract_statements
-from .parquet_io import (
-    ExtractionWriter,
-    already_processed_keys,
-    iter_input_rows,
+from .backends import (
+    BackendConnectionSpec,
+    EngineMetricsSnapshot,
+    InferenceBackend,
+    open_backend,
 )
-from .schema import output_schema_with_extraction
+from .parquet_io import (
+    ResumeState,
+    WindowedParquetSink,
+    _list_committed_parts,
+    discover_resume_state,
+    parts_dir_for,
+)
+from .planner import (
+    PlannedWindow,
+    StatementCache,
+    WindowBatch,
+    WindowLimits,
+    WindowPlanner,
+    finalize_window_outputs,
+)
+from .profiles import (
+    DEFAULT_PROFILE,
+    AssistantPrefillMode,
+    BackendKind,
+    TokenBudget,
+    TokenizerMode,
+    VllmEngineSpec,
+    get_profile,
+)
+from .schema import TextFieldMode, inspect_input_schema
+from .tokenization import InklingPromptEncoder, TokenPromptEncoder
 
 logger = logging.getLogger(__name__)
 
 
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+_PREFETCH_DONE = object()
+
+
+class _PrefetchError:
+    __slots__ = ("exc",)
+
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+
 @dataclass
 class RunConfig:
+    """Parquet extraction configuration with a typed profile factory."""
+
     input: str
     output: str
-    text_field: str
-    row_id_fields: list[str]
-    vllm_url: str
-    served_name: str
-    concurrency: int
-    write_batch_size: int
-    request_timeout: float
-    max_retries: int
-    temperature: float
-    top_p: float  # reserved for parse-failure rescue path
-    max_tokens: int
-    no_resume: bool
-    log_every: int
+    text_field: str = "predicted_statements"
+    row_id_fields: list[str] = field(default_factory=lambda: ["arxiv_id", "row_idx"])
+    vllm_url: str = "http://localhost:8000"
+    served_name: str = DEFAULT_PROFILE
+    concurrency: int = 256
+    write_batch_size: int = 256
+    request_timeout: float = 300.0
+    max_retries: int = 3
+    temperature: float = 0.0
+    top_p: float = 1.0
+    max_tokens: int = 4096
+    no_resume: bool = False
+    log_every: int = 50
     max_input_chars: int | None = None
+    profile: str = DEFAULT_PROFILE
+    backend: BackendKind = "offline"
+    model_path_or_repo: str | None = None
+    max_model_len: int | None = None
+    min_output_reserve: int | None = None
+    tokenizer_mode: TokenizerMode | None = None
+    assistant_prefill: AssistantPrefillMode | None = None
+    window_max_rows: int = 4096
+    window_max_unique_statements: int = 8192
+    window_max_prompt_tokens: int = 4_000_000
+    long_context_token_threshold: int = 4096
+    dedup_cache_size: int = 65_536
+    enable_dedup: bool = True
+    enable_ljf_sort: bool = True
+    http_micro_batch_size: int = 24
+    long_context_concurrency: int = 32
+    max_in_flight_windows: int = 2
+    engine: VllmEngineSpec | None = None
+    metrics_json_path: str | None = None
 
-
-def run_extraction(cfg: RunConfig) -> int:
-    """Synchronous entry point — wraps the async loop with asyncio.run."""
-    return asyncio.run(_run_async(cfg))
-
-
-async def _run_async(cfg: RunConfig) -> int:
-    input_path = Path(cfg.input)
-    output_path = Path(cfg.output)
-    if not input_path.exists():
-        logger.error("input parquet not found: %s", input_path)
-        return 2
-
-    skip_keys: set[tuple] = set()
-    if not cfg.no_resume:
-        skip_keys = already_processed_keys(output_path, key_fields=cfg.row_id_fields)
-        if skip_keys:
-            logger.info("resume: %d rows already in output, will skip", len(skip_keys))
-
-    input_schema = pq.ParquetFile(str(input_path)).schema_arrow
-    out_schema = output_schema_with_extraction(input_schema)
-
-    rows_done = 0
-    rows_seen = 0
-    statements_seen = 0
-    parse_ok = 0
-    t_start = time.perf_counter()
-
-    # ParquetWriter cannot append in-place: when resuming we write new rows to
-    # a sidecar file and concat at the end. Refusing to overwrite on --no-resume
-    # avoids silent data loss.
-    if output_path.exists() and cfg.no_resume:
-        logger.error(
-            "output exists and --no-resume passed: refusing to overwrite %s",
-            output_path,
+    @classmethod
+    def for_profile(
+        cls,
+        profile_name: str = DEFAULT_PROFILE,
+        *,
+        input: str,
+        output: str,
+        text_field: str = "predicted_statements",
+        row_id_fields: list[str] | None = None,
+        vllm_url: str = "http://localhost:8000",
+        served_name: str | None = None,
+        concurrency: int = 256,
+        write_batch_size: int = 256,
+        request_timeout: float = 300.0,
+        max_retries: int = 3,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        max_tokens: int | None = None,
+        no_resume: bool = False,
+        log_every: int = 50,
+        max_input_chars: int | None | _UnsetType = _UNSET,
+        backend: BackendKind | None = None,
+        model_path_or_repo: str | None = None,
+        max_model_len: int | None = None,
+        min_output_reserve: int | None = None,
+        tokenizer_mode: TokenizerMode | None = None,
+        assistant_prefill: AssistantPrefillMode | None = None,
+        window_max_rows: int = 4096,
+        window_max_unique_statements: int = 8192,
+        window_max_prompt_tokens: int = 4_000_000,
+        long_context_token_threshold: int = 4096,
+        dedup_cache_size: int = 65_536,
+        enable_dedup: bool = True,
+        enable_ljf_sort: bool = True,
+        http_micro_batch_size: int = 24,
+        long_context_concurrency: int = 32,
+        max_in_flight_windows: int = 2,
+        engine: VllmEngineSpec | None = None,
+        metrics_json_path: str | None = None,
+    ) -> RunConfig:
+        """Construct a RunConfig pre-populated from a registered ModelProfile."""
+        prof = get_profile(profile_name)
+        resolved_max_input_chars = (
+            prof.budget.max_input_chars
+            if isinstance(max_input_chars, _UnsetType)
+            else max_input_chars
         )
-        return 2
+        return cls(
+            input=input,
+            output=output,
+            text_field=text_field,
+            row_id_fields=list(row_id_fields) if row_id_fields is not None else ["arxiv_id", "row_idx"],
+            vllm_url=vllm_url,
+            served_name=served_name if served_name is not None else prof.served_name,
+            concurrency=concurrency,
+            write_batch_size=write_batch_size,
+            request_timeout=request_timeout,
+            max_retries=max_retries,
+            temperature=temperature,
+            top_p=top_p,
+            max_tokens=max_tokens if max_tokens is not None else prof.budget.max_output_tokens,
+            no_resume=no_resume,
+            log_every=log_every,
+            max_input_chars=resolved_max_input_chars,
+            profile=prof.name,
+            backend=backend if backend is not None else prof.default_backend,
+            model_path_or_repo=model_path_or_repo,
+            max_model_len=max_model_len if max_model_len is not None else prof.budget.max_model_len,
+            min_output_reserve=(
+                min_output_reserve
+                if min_output_reserve is not None
+                else prof.budget.min_output_reserve
+            ),
+            tokenizer_mode=tokenizer_mode if tokenizer_mode is not None else prof.tokenizer_mode,
+            assistant_prefill=(
+                assistant_prefill if assistant_prefill is not None else prof.assistant_prefill
+            ),
+            window_max_rows=window_max_rows,
+            window_max_unique_statements=window_max_unique_statements,
+            window_max_prompt_tokens=window_max_prompt_tokens,
+            long_context_token_threshold=long_context_token_threshold,
+            dedup_cache_size=dedup_cache_size,
+            enable_dedup=enable_dedup,
+            enable_ljf_sort=enable_ljf_sort,
+            http_micro_batch_size=http_micro_batch_size,
+            long_context_concurrency=long_context_concurrency,
+            max_in_flight_windows=max_in_flight_windows,
+            engine=engine if engine is not None else prof.engine,
+            metrics_json_path=metrics_json_path,
+        )
 
-    use_sidecar = output_path.exists() and bool(skip_keys)
-    write_target = (
-        output_path.with_suffix(output_path.suffix + ".partial") if use_sidecar else output_path
-    )
 
-    pending: list[dict] = []
-    flat_statements: list[str] = []
-    flat_back_index: list[tuple[int, int]] = []
-    for row in iter_input_rows(input_path, text_field=cfg.text_field):
-        rows_seen += 1
-        key = tuple(row[k] for k in cfg.row_id_fields)
-        if key in skip_keys:
+@dataclass(frozen=True, slots=True)
+class RunTelemetry:
+    """Measured end-to-end throughput, quality, error counts, and backend telemetry."""
+
+    rows_seen: int
+    rows_skipped_resume: int
+    rows_written: int
+    total_statements: int
+    unique_statements: int
+    cache_hits: int
+    within_window_dedup_hits: int
+    rejected_too_long: int
+    parse_ok: int
+    nonempty_funders: int
+    error_counts: dict[str, int]
+    total_prompt_tokens: int
+    total_completion_tokens: int
+    wall_seconds: float
+    rows_per_sec: float
+    statements_per_sec: float
+    prompt_tokens_per_sec: float
+    completion_tokens_per_sec: float
+    engine_metrics: EngineMetricsSnapshot
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rows_seen": self.rows_seen,
+            "rows_skipped_resume": self.rows_skipped_resume,
+            "rows_written": self.rows_written,
+            "total_statements": self.total_statements,
+            "unique_statements": self.unique_statements,
+            "cache_hits": self.cache_hits,
+            "within_window_dedup_hits": self.within_window_dedup_hits,
+            "rejected_too_long": self.rejected_too_long,
+            "parse_ok": self.parse_ok,
+            "nonempty_funders": self.nonempty_funders,
+            "error_counts": dict(self.error_counts),
+            "total_prompt_tokens": self.total_prompt_tokens,
+            "total_completion_tokens": self.total_completion_tokens,
+            "wall_seconds": self.wall_seconds,
+            "rows_per_sec": self.rows_per_sec,
+            "statements_per_sec": self.statements_per_sec,
+            "prompt_tokens_per_sec": self.prompt_tokens_per_sec,
+            "completion_tokens_per_sec": self.completion_tokens_per_sec,
+            "engine_metrics": asdict(self.engine_metrics),
+        }
+
+
+def _is_nonempty_text_value(value: Any, mode: TextFieldMode) -> bool:
+    if value is None:
+        return False
+    if mode is TextFieldMode.SCALAR_STRING:
+        return isinstance(value, str) and len(value) > 0
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        return bool(value)
+    for elem in value:
+        if elem is None:
             continue
-        ri = len(pending)
-        pending.append(row)
-        for si, stmt in enumerate(row[cfg.text_field]):
-            flat_statements.append(stmt)
-            flat_back_index.append((ri, si))
-    statements_seen = len(flat_statements)
+        if not isinstance(elem, str):
+            return True
+        if len(elem) > 0:
+            return True
+    return False
 
-    flat_results = await extract_statements(
-        flat_statements,
-        vllm_url=cfg.vllm_url,
-        served_name=cfg.served_name,
-        concurrency=cfg.concurrency,
-        max_retries=cfg.max_retries,
-        request_timeout=cfg.request_timeout,
-        temperature=cfg.temperature,
-        max_tokens=cfg.max_tokens,
+
+def _prescan_input_counts(
+    input_path: Path,
+    *,
+    text_field: str,
+    mode: TextFieldMode,
+    row_id_fields: tuple[str, ...],
+    completed_keys: frozenset[tuple[Any, ...]],
+) -> tuple[int, int, int]:
+    """Return (nonempty_rows_seen, rows_skipped_resume, unseen_rows) via columnar scan."""
+    cols = list(dict.fromkeys([*row_id_fields, text_field]))
+    pf = pq.ParquetFile(str(input_path))
+    rows_seen = 0
+    rows_skipped = 0
+
+    for batch in pf.iter_batches(columns=cols):
+        text_col = batch.column(text_field).to_pylist()
+        key_cols = [batch.column(name).to_pylist() for name in row_id_fields]
+        for idx, text_val in enumerate(text_col):
+            if not _is_nonempty_text_value(text_val, mode):
+                continue
+            rows_seen += 1
+            if completed_keys:
+                key = tuple(col[idx] for col in key_cols)
+                if key in completed_keys:
+                    rows_skipped += 1
+
+    unseen = rows_seen - rows_skipped
+    return rows_seen, rows_skipped, unseen
+
+
+def _iter_unseen_nonempty_rows(
+    input_path: Path,
+    *,
+    text_field: str,
+    mode: TextFieldMode,
+    row_id_fields: tuple[str, ...],
+    completed_keys: frozenset[tuple[Any, ...]],
+) -> Iterator[dict[str, Any]]:
+    pf = pq.ParquetFile(str(input_path))
+    for batch in pf.iter_batches():
+        for row in batch.to_pylist():
+            if not _is_nonempty_text_value(row.get(text_field), mode):
+                continue
+            if completed_keys:
+                key = tuple(row[k] for k in row_id_fields)
+                if key in completed_keys:
+                    continue
+            yield row
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    try:
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _resolve_budget(cfg: RunConfig, profile_budget: TokenBudget) -> TokenBudget:
+    max_output = cfg.max_tokens
+    max_model_len = cfg.max_model_len if cfg.max_model_len is not None else profile_budget.max_model_len
+    if max_model_len <= max_output:
+        raise ValueError(
+            f"max_model_len ({max_model_len}) must be greater than max_tokens ({max_output})"
+        )
+    if cfg.min_output_reserve is not None:
+        min_reserve = min(cfg.min_output_reserve, max_output)
+    else:
+        min_reserve = min(profile_budget.min_output_reserve, max_output)
+    return TokenBudget(
+        max_model_len=max_model_len,
+        max_output_tokens=max_output,
+        min_output_reserve=min_reserve,
         max_input_chars=cfg.max_input_chars,
     )
 
-    per_row: list[list] = [[None] * len(r[cfg.text_field]) for r in pending]
-    for result, (ri, si) in zip(flat_results, flat_back_index):
-        per_row[ri][si] = result
 
-    with ExtractionWriter(write_target, schema=out_schema, write_batch_size=cfg.write_batch_size) as writer:
-        for row, results in zip(pending, per_row):
-            extracted_funders: list[list[dict] | None] = []
-            extraction_raw: list[str] = []
-            extraction_error: list[str | None] = []
-            extraction_latency: list[float] = []
-            extraction_prompt_tokens: list[int] = []
-            extraction_completion_tokens: list[int] = []
-            for r in results:
-                if r.error is None and r.funders is not None:
-                    parse_ok += 1
-                    extracted_funders.append([f.model_dump() for f in r.funders])
-                else:
-                    extracted_funders.append(None)
-                extraction_raw.append(r.raw)
-                extraction_error.append(r.error)
-                extraction_latency.append(r.latency_ms)
-                extraction_prompt_tokens.append(r.prompt_tokens)
-                extraction_completion_tokens.append(r.completion_tokens)
+def _error_bucket(error_message: str) -> str:
+    prefix, sep, _ = error_message.partition(":")
+    return prefix.strip() if sep and prefix.strip() else "OtherError"
 
-            out_row = dict(row)
-            out_row["extracted_funders"] = extracted_funders
-            out_row["extraction_raw"] = extraction_raw
-            out_row["extraction_error"] = extraction_error
-            out_row["extraction_latency_ms"] = extraction_latency
-            out_row["extraction_prompt_tokens"] = extraction_prompt_tokens
-            out_row["extraction_completion_tokens"] = extraction_completion_tokens
-            writer.write(out_row)
 
-            rows_done += 1
-            if rows_done % cfg.log_every == 0:
-                elapsed = time.perf_counter() - t_start
-                rate = rows_done / elapsed if elapsed > 0 else 0
-                pr = parse_ok / statements_seen if statements_seen else 0
-                logger.info(
-                    "[%d done / %d seen] rows/s=%.2f parse_ok=%.1f%% statements=%d",
-                    rows_done, rows_seen, rate, pr * 100, statements_seen,
-                )
+def execute_parquet_pipeline(
+    cfg: RunConfig,
+    *,
+    token_encoder: TokenPromptEncoder | None = None,
+    backend_override: InferenceBackend | None = None,
+) -> RunTelemetry:
+    """Run crash-safe streaming Parquet extraction and return structured RunTelemetry.
 
-    if use_sidecar:
-        existing = pq.read_table(output_path)
-        new_rows = pq.read_table(write_target)
-        merged = pa.concat_tables([existing, new_rows])
-        pq.write_table(merged, output_path)
-        write_target.unlink()
-        logger.info("merged %d resumed rows into %s", new_rows.num_rows, output_path)
+    Validates input existence, --no-resume overwrite guard, Arrow schema, and resume
+    state before loading any tokenizer or opening any GPU backend. When zero unseen
+    rows remain, finalizes the sink and returns immediately without booting a model.
+    """
+    t_start = time.perf_counter()
+    input_path = Path(cfg.input)
+    output_path = Path(cfg.output)
 
-    elapsed = time.perf_counter() - t_start
-    logger.info(
-        "done: rows_seen=%d rows_done=%d statements=%d parse_ok=%d elapsed=%.1fs",
-        rows_seen, rows_done, statements_seen, parse_ok, elapsed,
+    if input_path.resolve() == output_path.resolve():
+        raise ValueError(
+            f"Input and output paths must differ (both resolve to {input_path.resolve()})"
+        )
+
+    if not input_path.exists():
+        raise FileNotFoundError(f"Input parquet not found: {input_path}")
+
+    if cfg.no_resume:
+        parts_dir = parts_dir_for(output_path)
+        has_parts = bool(_list_committed_parts(parts_dir))
+        if output_path.exists() or has_parts:
+            raise FileExistsError(
+                f"Output exists and --no-resume passed: refusing to overwrite {output_path}"
+            )
+
+    schema_info = inspect_input_schema(
+        input_path,
+        text_field=cfg.text_field,
+        row_id_fields=cfg.row_id_fields,
     )
+
+    if cfg.no_resume:
+        resume_state = ResumeState(
+            completed_keys=frozenset(),
+            next_part_seq=0,
+            existing_parts=(),
+            output_exists=False,
+        )
+    else:
+        resume_state = discover_resume_state(
+            output_path,
+            key_fields=schema_info.row_id_fields,
+            expected_schema=schema_info.output_schema,
+        )
+        if resume_state.completed_keys:
+            logger.info(
+                "resume: %d rows already committed (output_exists=%s, parts=%d), will skip",
+                len(resume_state.completed_keys),
+                resume_state.output_exists,
+                len(resume_state.existing_parts),
+            )
+
+    rows_seen, rows_skipped_resume, unseen_rows = _prescan_input_counts(
+        input_path,
+        text_field=schema_info.text_field,
+        mode=schema_info.text_field_mode,
+        row_id_fields=schema_info.row_id_fields,
+        completed_keys=resume_state.completed_keys,
+    )
+
+    sink = WindowedParquetSink(
+        output_path,
+        schema=schema_info.output_schema,
+        start_part_seq=resume_state.next_part_seq,
+        row_group_size=cfg.write_batch_size,
+    )
+
+    if unseen_rows == 0:
+        sink.finalize()
+        wall_seconds = time.perf_counter() - t_start
+        telemetry = RunTelemetry(
+            rows_seen=rows_seen,
+            rows_skipped_resume=rows_skipped_resume,
+            rows_written=0,
+            total_statements=0,
+            unique_statements=0,
+            cache_hits=0,
+            within_window_dedup_hits=0,
+            rejected_too_long=0,
+            parse_ok=0,
+            nonempty_funders=0,
+            error_counts={},
+            total_prompt_tokens=0,
+            total_completion_tokens=0,
+            wall_seconds=wall_seconds,
+            rows_per_sec=0.0,
+            statements_per_sec=0.0,
+            prompt_tokens_per_sec=0.0,
+            completion_tokens_per_sec=0.0,
+            engine_metrics=EngineMetricsSnapshot(
+                backend_kind=cfg.backend,
+                engine_version="skipped-zero-unseen",
+                gpu_name="none",
+                peak_gpu_memory_mb=0.0,
+                model_load_seconds=0.0,
+            ),
+        )
+        if cfg.metrics_json_path:
+            _write_json_atomic(Path(cfg.metrics_json_path), telemetry.to_dict())
+        logger.info(
+            "done (no unseen rows): rows_seen=%d skipped=%d elapsed=%.2fs",
+            rows_seen,
+            rows_skipped_resume,
+            wall_seconds,
+        )
+        return telemetry
+
+    profile = get_profile(cfg.profile)
+    engine_spec = cfg.engine if cfg.engine is not None else profile.engine
+    budget = _resolve_budget(cfg, profile.budget)
+
+    resolved_encoder = token_encoder
+    needs_token_encoder = cfg.backend in ("offline", "offline-async", "completions")
+    if resolved_encoder is None and needs_token_encoder and profile.codec_kind == "inkling-tokens":
+        prefill_mode = (
+            cfg.assistant_prefill
+            if cfg.assistant_prefill is not None
+            else profile.assistant_prefill
+        )
+        tok_mode = cfg.tokenizer_mode if cfg.tokenizer_mode is not None else profile.tokenizer_mode
+        resolved_encoder = InklingPromptEncoder.from_model(
+            cfg.model_path_or_repo or profile.model_repo,
+            prefill_mode=prefill_mode,
+            tokenizer_mode=tok_mode,
+        )
+    if needs_token_encoder and resolved_encoder is None:
+        raise ValueError(
+            f"Backend {cfg.backend!r} requires a TokenPromptEncoder, which is unsupported "
+            f"for profile {profile.name!r} (codec_kind={profile.codec_kind!r}); "
+            "use backend='chat' or pass an explicit token_encoder"
+        )
+
+    cache = (
+        StatementCache(max_entries=cfg.dedup_cache_size)
+        if (cfg.enable_dedup and cfg.temperature == 0.0 and cfg.dedup_cache_size > 0)
+        else None
+    )
+    limits = WindowLimits(
+        max_rows=cfg.window_max_rows,
+        max_unique_statements=cfg.window_max_unique_statements,
+        max_prompt_tokens=cfg.window_max_prompt_tokens,
+        long_context_token_threshold=cfg.long_context_token_threshold,
+        enable_ljf_sort=cfg.enable_ljf_sort,
+    )
+    planner = WindowPlanner(
+        budget=budget,
+        limits=limits,
+        temperature=cfg.temperature,
+        token_encoder=resolved_encoder if needs_token_encoder else None,
+        chat_template_kwargs=profile.chat_template_kwargs_dict(),
+        stop_token_ids=profile.stop_token_ids,
+        enable_dedup=cfg.enable_dedup,
+        cache=cache,
+    )
+
+    if backend_override is not None:
+        backend: InferenceBackend = backend_override
+    else:
+        conn_spec = BackendConnectionSpec(
+            kind=cfg.backend,
+            model_path_or_repo=cfg.model_path_or_repo,
+            vllm_url=cfg.vllm_url,
+            served_name=cfg.served_name,
+            concurrency=cfg.concurrency,
+            http_micro_batch_size=cfg.http_micro_batch_size,
+            long_context_concurrency=cfg.long_context_concurrency,
+            request_timeout=cfg.request_timeout,
+            max_retries=cfg.max_retries,
+            max_in_flight_windows=cfg.max_in_flight_windows,
+            engine=engine_spec,
+            max_model_len=budget.max_model_len,
+        )
+        backend = open_backend(conn_spec, profile=profile, token_encoder=resolved_encoder)
+
+    prefetch_q: queue.Queue[Any] = queue.Queue(maxsize=1)
+    stop_prefetch = threading.Event()
+    in_flight_lock = threading.Lock()
+    in_flight_planned: dict[int, PlannedWindow] = {}
+
+    def _put_with_cancel(item: Any) -> bool:
+        while not stop_prefetch.is_set():
+            try:
+                prefetch_q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _prefetch_worker() -> None:
+        try:
+            row_iter = _iter_unseen_nonempty_rows(
+                input_path,
+                text_field=schema_info.text_field,
+                mode=schema_info.text_field_mode,
+                row_id_fields=schema_info.row_id_fields,
+                completed_keys=resume_state.completed_keys,
+            )
+            for planned in planner.plan_rows(
+                row_iter,
+                text_field=schema_info.text_field,
+                mode=schema_info.text_field_mode,
+                start_window_seq=resume_state.next_part_seq,
+            ):
+                if not _put_with_cancel(planned):
+                    return
+        except BaseException as exc:
+            _put_with_cancel(_PrefetchError(exc))
+        finally:
+            while True:
+                try:
+                    prefetch_q.put(_PREFETCH_DONE, timeout=0.1)
+                    break
+                except queue.Full:
+                    if stop_prefetch.is_set():
+                        break
+
+    def _batch_stream() -> Iterator[WindowBatch]:
+        while not stop_prefetch.is_set():
+            try:
+                item = prefetch_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if item is _PREFETCH_DONE:
+                break
+            if isinstance(item, _PrefetchError):
+                raise item.exc
+            planned_win: PlannedWindow = item
+            with in_flight_lock:
+                in_flight_planned[planned_win.window_seq] = planned_win
+            yield planned_win.batch
+
+    rows_written = 0
+    total_statements = 0
+    unique_statements = 0
+    cache_hits = 0
+    within_window_dedup_hits = 0
+    rejected_too_long = 0
+    parse_ok = 0
+    nonempty_funders = 0
+    error_counter: Counter[str] = Counter()
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    next_log_threshold = max(1, cfg.log_every)
+
+    backend.open()
+    prefetch_thread = threading.Thread(
+        target=_prefetch_worker,
+        name="parquet-window-prefetch",
+        daemon=True,
+    )
+    prefetch_thread.start()
+
+    stream: Iterator[Any] | None = None
+    try:
+        stream = backend.generate_windows(_batch_stream())
+        for completed in stream:
+            with in_flight_lock:
+                planned = in_flight_planned.pop(completed.window_seq)
+
+            out_rows, flat_parsed = finalize_window_outputs(
+                planned,
+                completed.generations,
+                strip_inkling_envelope=profile.uses_inkling_envelope,
+                cache=cache,
+            )
+            sink.commit_window(planned.window_seq, out_rows)
+
+            rows_written += len(out_rows)
+            total_statements += planned.total_statements
+            unique_statements += len(planned.batch.requests)
+            cache_hits += planned.cache_hits
+            within_window_dedup_hits += planned.within_window_dedup_hits
+            rejected_too_long += planned.rejected_too_long
+
+            for parsed in flat_parsed:
+                total_prompt_tokens += parsed.prompt_tokens
+                total_completion_tokens += parsed.completion_tokens
+                if parsed.error is None and parsed.funders_dicts is not None:
+                    parse_ok += 1
+                    if parsed.funders_dicts:
+                        nonempty_funders += 1
+                elif parsed.error is not None:
+                    error_counter[_error_bucket(parsed.error)] += 1
+
+            if rows_written >= next_log_threshold:
+                elapsed = time.perf_counter() - t_start
+                rate = rows_written / elapsed if elapsed > 0 else 0.0
+                pr = (parse_ok / total_statements * 100.0) if total_statements else 0.0
+                logger.info(
+                    "[%d / %d unseen rows] rows/s=%.2f parse_ok=%.1f%% statements=%d unique=%d",
+                    rows_written,
+                    unseen_rows,
+                    rate,
+                    pr,
+                    total_statements,
+                    unique_statements,
+                )
+                while next_log_threshold <= rows_written:
+                    next_log_threshold += max(1, cfg.log_every)
+
+        engine_metrics = backend.metrics_snapshot()
+    finally:
+        stop_prefetch.set()
+        close_fn = getattr(stream, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                logger.warning("Error closing backend window stream", exc_info=True)
+        # Drain one slot if producer is blocked waiting to exit.
+        try:
+            prefetch_q.get_nowait()
+        except queue.Empty:
+            pass
+        prefetch_thread.join(timeout=10.0)
+        backend.close()
+
+    sink.finalize()
+    wall_seconds = time.perf_counter() - t_start
+    safe_wall = wall_seconds if wall_seconds > 0 else 1e-9
+
+    telemetry = RunTelemetry(
+        rows_seen=rows_seen,
+        rows_skipped_resume=rows_skipped_resume,
+        rows_written=rows_written,
+        total_statements=total_statements,
+        unique_statements=unique_statements,
+        cache_hits=cache_hits,
+        within_window_dedup_hits=within_window_dedup_hits,
+        rejected_too_long=rejected_too_long,
+        parse_ok=parse_ok,
+        nonempty_funders=nonempty_funders,
+        error_counts=dict(sorted(error_counter.items())),
+        total_prompt_tokens=total_prompt_tokens,
+        total_completion_tokens=total_completion_tokens,
+        wall_seconds=wall_seconds,
+        rows_per_sec=rows_written / safe_wall,
+        statements_per_sec=total_statements / safe_wall,
+        prompt_tokens_per_sec=total_prompt_tokens / safe_wall,
+        completion_tokens_per_sec=total_completion_tokens / safe_wall,
+        engine_metrics=engine_metrics,
+    )
+
+    if cfg.metrics_json_path:
+        _write_json_atomic(Path(cfg.metrics_json_path), telemetry.to_dict())
+
+    logger.info(
+        "done: rows_seen=%d skipped=%d written=%d statements=%d unique=%d parse_ok=%d elapsed=%.1fs",
+        rows_seen,
+        rows_skipped_resume,
+        rows_written,
+        total_statements,
+        unique_statements,
+        parse_ok,
+        wall_seconds,
+    )
+    return telemetry
+
+
+def run_extraction(cfg: RunConfig) -> int:
+    """Synchronous CLI wrapper returning 0 on success and 2 on missing input or overwrite refusal."""
+    try:
+        execute_parquet_pipeline(cfg)
+    except (FileNotFoundError, FileExistsError) as exc:
+        logger.error("%s", exc)
+        return 2
     return 0
