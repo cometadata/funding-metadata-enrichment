@@ -87,6 +87,18 @@ def _add_shared_engine_flags(
         default=eng.speculative is not None,
         help="Enable or disable Inkling2 DSpark multi-token prediction (num_speculative_tokens=7).",
     )
+    parser.add_argument(
+        "--sm90-patches",
+        action=argparse.BooleanOptionalAction,
+        default=bool(eng.sm90_patches is not None and eng.sm90_patches.enabled),
+        help="Enable or disable Hopper SM90 W8A8 FP8 and kernel runtime patches.",
+    )
+    parser.add_argument(
+        "--gpu-replicas",
+        type=int,
+        default=eng.gpu_replicas,
+        help="Number of co-resident offline vLLM engine replicas on the GPU.",
+    )
     if include_loop_guard:
         parser.add_argument(
             "--loop-guard",
@@ -241,13 +253,30 @@ def build_parser(
 
 def _build_engine_spec(args: argparse.Namespace, prof: ModelProfile) -> VllmEngineSpec:
     base = prof.engine
-    speculative = DSparkMtpSpec(num_speculative_tokens=7) if args.dspark_mtp else None
+    speculative = (
+        base.speculative
+        if (args.dspark_mtp and base.speculative is not None)
+        else (DSparkMtpSpec(num_speculative_tokens=7) if args.dspark_mtp else None)
+    )
     loop_guard_enabled = bool(getattr(args, "loop_guard", base.loop_guard.enabled))
     loop_guard = LoopGuardSpec(
         enabled=loop_guard_enabled,
         min_period_tokens=base.loop_guard.min_period_tokens,
         min_consecutive_repeats=base.loop_guard.min_consecutive_repeats,
     )
+    sm90_enabled = getattr(
+        args,
+        "sm90_patches",
+        bool(base.sm90_patches is not None and base.sm90_patches.enabled),
+    )
+    if not sm90_enabled:
+        sm90_patches = None
+    elif base.sm90_patches is not None:
+        sm90_patches = base.sm90_patches
+    else:
+        from .sm90.spec import Sm90PatchSpec
+
+        sm90_patches = Sm90PatchSpec.sm90_verified_default()
     eng = VllmEngineSpec(
         dtype=getattr(args, "dtype", base.dtype),
         gpu_memory_utilization=getattr(args, "gpu_memory_utilization", base.gpu_memory_utilization),
@@ -258,12 +287,15 @@ def _build_engine_spec(args: argparse.Namespace, prof: ModelProfile) -> VllmEngi
         enforce_eager=args.enforce_eager,
         cudagraph_mode=args.cudagraph_mode,
         cudagraph_capture_sizes=base.cudagraph_capture_sizes,
+        cudagraph_v2=base.cudagraph_v2,
+        sm90_patches=sm90_patches,
         kv_cache_dtype=args.kv_cache_dtype,
         kv_cache_dtype_skip_layers=base.kv_cache_dtype_skip_layers,
         enable_prefix_caching=args.enable_prefix_caching,
         speculative=speculative,
         loop_guard=loop_guard,
         api_server_count=getattr(args, "api_server_count", base.api_server_count),
+        gpu_replicas=getattr(args, "gpu_replicas", base.gpu_replicas),
         seed=base.seed,
         extra_args=base.extra_args,
     )

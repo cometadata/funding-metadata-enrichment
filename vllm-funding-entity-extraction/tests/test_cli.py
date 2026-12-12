@@ -84,7 +84,7 @@ def test_inkling_parser_defaults_and_serve_dispatch(monkeypatch):
     assert not hasattr(s_args, "lora_repo")
     assert s_args.served_name == "inkling-2-mini"
     assert s_args.max_model_len == 24576
-    assert s_args.max_num_seqs == 192
+    assert s_args.max_num_seqs == 1024
     assert s_args.max_num_batched_tokens == 16384
     assert s_args.enable_prefix_caching is True
     assert s_args.dspark_mtp is True
@@ -208,3 +208,50 @@ def test_cli_llama_profile_exits_with_deprecation_message(capsys):
     with pytest.raises(SystemExit) as exc_lora:
         main(["serve", "--lora-repo", "org/adapter"])
     assert exc_lora.value.code == 2
+
+
+def test_cli_gpu_replicas_flag_populates_engine_spec(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    captured = {}
+
+    def _fake_run(cfg):
+        captured["run_cfg"] = cfg
+        return 0
+
+    def _fake_eval(eval_cfg):
+        captured["eval_cfg"] = eval_cfg
+        return SimpleNamespace(exit_code=0)
+
+    def _fake_serve(serve_cfg):
+        captured["serve_cfg"] = serve_cfg
+        return 0
+
+    monkeypatch.setattr("funding_entity_extractor.cli.run_extraction", _fake_run)
+    monkeypatch.setattr("funding_entity_extractor.cli.run_eval_suite", _fake_eval)
+    monkeypatch.setattr("funding_entity_extractor.cli.run_serve", _fake_serve)
+
+    assert (
+        main([
+            "run",
+            "--input", str(tmp_path / "in.parquet"),
+            "--output", str(tmp_path / "out.parquet"),
+            "--gpu-replicas", "2",
+        ])
+        == 0
+    )
+    assert captured["run_cfg"].engine.gpu_replicas == 2
+
+    assert (
+        main([
+            "eval",
+            "--splits-dir", str(tmp_path / "splits"),
+            "--eval-dir", str(tmp_path / "eval_out"),
+            "--gpu-replicas", "2",
+        ])
+        == 0
+    )
+    assert captured["eval_cfg"].engine.gpu_replicas == 2
+
+    assert main(["serve", "--gpu-replicas", "2"]) == 0
+    assert captured["serve_cfg"].engine.gpu_replicas == 2

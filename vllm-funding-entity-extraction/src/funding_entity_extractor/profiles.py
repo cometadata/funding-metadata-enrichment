@@ -6,6 +6,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Literal
 
+from .codecs import VALID_WIRE_CODECS, WireCodecKind
+from .sm90.spec import Sm90PatchSpec
+
 CudagraphMode = Literal[
     "AUTO",
     "NONE",
@@ -37,6 +40,98 @@ INKLING_EXPECTED_VLLM_ARCH = "Inkling2LoopForConditionalGeneration"
 
 _INKLING_STOP_IDS_DIRECT: tuple[int, ...] = (200010, 200006)
 _INKLING_STOP_IDS_NONE: tuple[int, ...] = (200006,)
+_PREFILL_CUDAGRAPH_BUCKETS: tuple[int, ...] = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128,
+    256,
+    384,
+    512,
+    768,
+    1024,
+    1536,
+    2048,
+    3072,
+    4096,
+    6144,
+    8192,
+    12288,
+    16384,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CudagraphV2Spec:
+    """vLLM V2 breakable CUDA graph capture schedule covering decode and prefill."""
+
+    cudagraph_mode: CudagraphMode = "FULL_AND_PIECEWISE"
+    use_breakable_cudagraph: bool = True
+    max_decode_requests: int | None = None
+    max_prefill_tokens: int = 8192
+
+    def __post_init__(self) -> None:
+        if self.cudagraph_mode not in _VALID_CUDAGRAPH_MODES or self.cudagraph_mode == "AUTO":
+            raise ValueError(
+                f"CudagraphV2Spec requires an explicit cudagraph_mode != 'AUTO', got {self.cudagraph_mode!r}"
+            )
+        if self.max_prefill_tokens <= 0:
+            raise ValueError("max_prefill_tokens must be positive")
+        if self.max_decode_requests is not None and self.max_decode_requests <= 0:
+            raise ValueError("max_decode_requests must be positive or None")
+
+    def to_compilation_config_dict(
+        self,
+        *,
+        max_num_seqs: int,
+        max_num_batched_tokens: int,
+        num_speculative_tokens: int,
+    ) -> dict[str, object]:
+        """Build vLLM V2 compilation_config dict without deprecated V1 capture keys."""
+        if max_num_seqs <= 0 or max_num_batched_tokens <= 0:
+            raise ValueError("max_num_seqs and max_num_batched_tokens must be positive")
+        if num_speculative_tokens < 0:
+            raise ValueError("num_speculative_tokens must be non-negative")
+        if self.cudagraph_mode == "NONE":
+            return {"cudagraph_mode": "NONE"}
+
+        max_reqs = (
+            self.max_decode_requests if self.max_decode_requests is not None else max_num_seqs
+        )
+        raw_req_sizes: list[int] = [1, 2, 4]
+        raw_req_sizes.extend(range(8, min(64, max_reqs) + 1, 8))
+        raw_req_sizes.extend(range(80, min(256, max_reqs) + 1, 16))
+        raw_req_sizes.extend(range(288, min(512, max_reqs) + 1, 32))
+        if max_reqs > 512:
+            raw_req_sizes.extend(range(576, min(1024, max_reqs) + 1, 64))
+        if max_reqs > 1024:
+            raw_req_sizes.extend(range(1152, max_reqs + 1, 128))
+        raw_req_sizes.append(max_reqs)
+        req_sizes = sorted({size for size in raw_req_sizes if size <= max_reqs})
+
+        max_decode_tokens = max_reqs * (num_speculative_tokens + 1)
+        eff_max_prefill = max(
+            max(64, max_reqs),
+            min(self.max_prefill_tokens, max_num_batched_tokens),
+        )
+        prefill_sizes = sorted(
+            {size for size in _PREFILL_CUDAGRAPH_BUCKETS if size <= eff_max_prefill}
+            | {eff_max_prefill}
+        )
+
+        return {
+            "cudagraph_mode": self.cudagraph_mode,
+            "use_breakable_cudagraph": self.use_breakable_cudagraph,
+            "max_decode_cudagraph_capture_requests": max_reqs,
+            "decode_cudagraph_capture_request_sizes": req_sizes,
+            "max_decode_cudagraph_capture_tokens": max_decode_tokens,
+            "max_prefill_cudagraph_capture_tokens": eff_max_prefill,
+            "prefill_cudagraph_capture_token_sizes": prefill_sizes,
+        }
 
 
 class AssistantPrefillMode(str, Enum):
@@ -76,6 +171,7 @@ class DSparkMtpSpec:
 
     num_speculative_tokens: Literal[7] = 7
     draft_sample_method: Literal["probabilistic", "greedy"] | None = "greedy"
+    kv_cache_dtype: Literal["auto", "bfloat16"] | None = None
 
     def __post_init__(self) -> None:
         if self.num_speculative_tokens != 7:
@@ -85,6 +181,8 @@ class DSparkMtpSpec:
             "greedy",
         ):
             raise ValueError("draft_sample_method must be 'probabilistic', 'greedy', or None")
+        if self.kv_cache_dtype is not None and self.kv_cache_dtype not in ("auto", "bfloat16"):
+            raise ValueError("DSpark kv_cache_dtype must be 'auto', 'bfloat16', or None")
 
     def to_vllm_dict(self) -> dict[str, object]:
         cfg: dict[str, object] = {
@@ -93,6 +191,8 @@ class DSparkMtpSpec:
         }
         if self.draft_sample_method is not None:
             cfg["draft_sample_method"] = self.draft_sample_method
+        if self.kv_cache_dtype is not None:
+            cfg["kv_cache_dtype"] = self.kv_cache_dtype
         return cfg
 
 
@@ -105,7 +205,7 @@ class LoopGuardSpec:
     min_consecutive_repeats: int = 6
 
     def __post_init__(self) -> None:
-        if self.min_period_tokens < 8 or self.min_consecutive_repeats < 3:
+        if self.min_period_tokens < 4 or self.min_consecutive_repeats < 3:
             raise ValueError("loop guard thresholds are too aggressive for JSON output")
 
 
@@ -122,12 +222,15 @@ class VllmEngineSpec:
     enforce_eager: bool = False
     cudagraph_mode: CudagraphMode = "AUTO"
     cudagraph_capture_sizes: tuple[int, ...] | None = None
+    cudagraph_v2: CudagraphV2Spec | None = None
+    sm90_patches: Sm90PatchSpec | None = None
     kv_cache_dtype: KvCacheDtype = "auto"
     kv_cache_dtype_skip_layers: tuple[int, ...] = ()
     enable_prefix_caching: bool = False
     speculative: DSparkMtpSpec | None = None
     loop_guard: LoopGuardSpec = field(default_factory=LoopGuardSpec)
     api_server_count: int = 1
+    gpu_replicas: int = 1
     seed: int = 0
     extra_args: tuple[str, ...] = ()
 
@@ -138,6 +241,8 @@ class VllmEngineSpec:
             raise ValueError("batch limits must be positive")
         if self.tensor_parallel_size <= 0 or self.api_server_count <= 0:
             raise ValueError("parallelism counts must be positive")
+        if isinstance(self.gpu_replicas, bool) or self.gpu_replicas < 1:
+            raise ValueError("gpu_replicas must be >= 1")
         if self.cudagraph_mode not in _VALID_CUDAGRAPH_MODES:
             raise ValueError(f"unsupported cudagraph_mode {self.cudagraph_mode!r}")
         if self.kv_cache_dtype not in _VALID_KV_CACHE_DTYPES:
@@ -167,15 +272,26 @@ class VllmEngineSpec:
         return tuple(sizes)
 
     def compilation_config_dict(self) -> dict[str, object] | None:
-        """Build vLLM V1 compilation_config dict, or None when using native defaults or eager."""
+        """Build vLLM V2 or legacy V1 compilation_config dict, or None for native/eager."""
         if self.enforce_eager:
             return None
+        if self.cudagraph_mode == "NONE":
+            return {"cudagraph_mode": "NONE"}
+        if (
+            self.cudagraph_v2 is not None
+            and self.cudagraph_mode in ("AUTO", self.cudagraph_v2.cudagraph_mode)
+            and self.cudagraph_capture_sizes is None
+        ):
+            k = self.speculative.num_speculative_tokens if self.speculative is not None else 0
+            return self.cudagraph_v2.to_compilation_config_dict(
+                max_num_seqs=self.max_num_seqs,
+                max_num_batched_tokens=self.max_num_batched_tokens,
+                num_speculative_tokens=k,
+            )
         if self.cudagraph_mode == "AUTO":
             if self.cudagraph_capture_sizes is None:
                 return None
             return {"cudagraph_capture_sizes": list(self.resolved_capture_sizes())}
-        if self.cudagraph_mode == "NONE":
-            return {"cudagraph_mode": "NONE"}
         return {
             "cudagraph_mode": self.cudagraph_mode,
             "cudagraph_capture_sizes": list(self.resolved_capture_sizes()),
@@ -198,6 +314,7 @@ class ModelProfile:
     assistant_prefill: AssistantPrefillMode = AssistantPrefillMode.NONE
     tokenizer_mode: TokenizerMode = "tiktoken"
     expected_vllm_architecture: str | None = None
+    wire_codec: WireCodecKind = "json"
 
     def __post_init__(self) -> None:
         if self.codec_kind not in _VALID_CODEC_KINDS:
@@ -206,8 +323,21 @@ class ModelProfile:
             raise ValueError(f"unsupported default_backend {self.default_backend!r}")
         if self.tokenizer_mode not in _VALID_TOKENIZER_MODES:
             raise ValueError(f"unsupported tokenizer_mode {self.tokenizer_mode!r}")
-        if self.uses_inkling_envelope and self.engine.kv_cache_dtype not in ("auto", "bfloat16"):
-            raise ValueError("Inkling2 KV cache dtype must be 'auto' or 'bfloat16'")
+        if self.wire_codec not in VALID_WIRE_CODECS:
+            raise ValueError(f"unsupported wire_codec {self.wire_codec!r}")
+        if self.uses_inkling_envelope:
+            sm90_fp8_kv_unlocked = bool(
+                self.engine.sm90_patches is not None
+                and self.engine.sm90_patches.enabled
+                and self.engine.sm90_patches.unlock_sm90_fp8_kv
+            )
+            allowed_kv = (
+                ("auto", "bfloat16", "fp8", "fp8_e4m3")
+                if sm90_fp8_kv_unlocked
+                else ("auto", "bfloat16")
+            )
+            if self.engine.kv_cache_dtype not in allowed_kv:
+                raise ValueError("Inkling2 KV cache dtype must be 'auto' or 'bfloat16'")
 
     @property
     def uses_inkling_envelope(self) -> bool:
@@ -243,12 +373,18 @@ _PROFILES: dict[str, ModelProfile] = {
             dtype="auto",
             gpu_memory_utilization=0.92,
             tensor_parallel_size=1,
-            max_num_seqs=192,
+            max_num_seqs=1024,
             max_num_batched_tokens=16384,
             language_model_only=True,
             enforce_eager=False,
             cudagraph_mode="AUTO",
             cudagraph_capture_sizes=None,
+            cudagraph_v2=CudagraphV2Spec(
+                cudagraph_mode="FULL_AND_PIECEWISE",
+                use_breakable_cudagraph=True,
+                max_prefill_tokens=16384,
+            ),
+            sm90_patches=Sm90PatchSpec.sm90_verified_default(),
             kv_cache_dtype="auto",
             enable_prefix_caching=True,
             speculative=DSparkMtpSpec(num_speculative_tokens=7),

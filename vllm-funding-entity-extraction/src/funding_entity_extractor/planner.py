@@ -7,6 +7,14 @@ from dataclasses import dataclass
 import threading
 from typing import Any, Iterator, Literal, Mapping, Sequence
 
+import orjson
+
+from .codecs import (
+    VALID_PROMPT_TEMPLATES,
+    CompactTupleV1Codec,
+    PromptTemplateKind,
+    WireCodecKind,
+)
 from .models import (
     ChatPrompt,
     EncodedPrompt,
@@ -22,6 +30,7 @@ from .schema import TextFieldMode
 from .tokenization import TokenPromptEncoder, strip_inkling_envelope as _strip_inkling_envelope
 
 _CHAT_STATIC_OVERHEAD_TOKENS = 137
+_CHAT_CT1_STATIC_OVERHEAD_TOKENS = 64
 _ENCODE_CHUNK_ROWS = 256
 
 
@@ -29,8 +38,8 @@ _ENCODE_CHUNK_ROWS = 256
 class WindowLimits:
     """Hard per-window ceilings bounding CPU RAM and offline drain bubbles."""
 
-    max_rows: int = 4096
-    max_unique_statements: int = 8192
+    max_rows: int = 16384
+    max_unique_statements: int = 16384
     max_prompt_tokens: int = 4_000_000
     long_context_token_threshold: int = 4096
     enable_ljf_sort: bool = True
@@ -195,8 +204,17 @@ def normalize_row_statements(
     raise ValueError(f"Unsupported TextFieldMode {mode!r}")
 
 
-def _estimate_chat_prompt_tokens(statement: str) -> int:
-    return _CHAT_STATIC_OVERHEAD_TOKENS + max(1, (len(statement) + 3) // 4)
+def _estimate_chat_prompt_tokens(
+    statement: str,
+    *,
+    prompt_template: PromptTemplateKind = "stock_137",
+) -> int:
+    overhead = (
+        _CHAT_CT1_STATIC_OVERHEAD_TOKENS
+        if prompt_template == "ct1_b64"
+        else _CHAT_STATIC_OVERHEAD_TOKENS
+    )
+    return overhead + max(1, (len(statement) + 3) // 4)
 
 
 def _make_empty_statement_parsed() -> ParsedStatement:
@@ -278,9 +296,12 @@ class WindowPlanner:
         stop_token_ids: tuple[int, ...] = (),
         enable_dedup: bool = True,
         cache: StatementCache | None = None,
+        prompt_template: PromptTemplateKind = "stock_137",
     ) -> None:
         if temperature < 0.0:
             raise ValueError("temperature must be non-negative")
+        if prompt_template not in VALID_PROMPT_TEMPLATES:
+            raise ValueError(f"Unsupported prompt_template {prompt_template!r}")
         self._budget = budget
         self._limits = limits
         self._temperature = temperature
@@ -291,6 +312,7 @@ class WindowPlanner:
         self._chat_stop_token_ids = tuple(stop_token_ids)
         self._dedup_active = enable_dedup and (temperature == 0.0)
         self._cache = cache if self._dedup_active else None
+        self._prompt_template: PromptTemplateKind = prompt_template
 
     @property
     def dedup_active(self) -> bool:
@@ -333,6 +355,8 @@ class WindowPlanner:
             for stmt, token_ids in zip(to_encode, encoded_ids_list, strict=True):
                 tok_count = len(token_ids)
                 max_toks, err = check_budget_or_max_tokens(stmt, tok_count, self._budget)
+                if max_toks is not None and self._prompt_template == "ct1_b64":
+                    max_toks = min(max_toks, 1536)
                 if err is not None:
                     prepared[stmt] = _PreparedCandidate(
                         statement=stmt,
@@ -351,10 +375,15 @@ class WindowPlanner:
                     )
         else:
             for stmt in to_encode:
-                est_tokens = _estimate_chat_prompt_tokens(stmt)
+                est_tokens = _estimate_chat_prompt_tokens(
+                    stmt,
+                    prompt_template=self._prompt_template,
+                )
                 max_toks, err = check_budget_or_max_tokens(stmt, None, self._budget)
                 prompt = ChatPrompt(
-                    messages=tuple(build_messages(stmt)),
+                    messages=tuple(
+                        build_messages(stmt, prompt_template=self._prompt_template)
+                    ),
                     chat_template_kwargs=self._chat_template_kwargs,
                     stop_token_ids=self._chat_stop_token_ids,
                 )
@@ -605,8 +634,11 @@ def finalize_window_outputs(
     *,
     strip_inkling_envelope: bool,
     cache: StatementCache | None = None,
+    wire_codec: WireCodecKind = "json",
 ) -> tuple[list[dict[str, Any]], list[ParsedStatement]]:
     """Parse GPU outputs, update optional LRU cache, and scatter rows into exact input order."""
+    if wire_codec not in ("json", "ct1"):
+        raise ValueError(f"Unsupported wire_codec {wire_codec!r}")
     expected = len(planned.batch.requests)
     if len(generations) != expected:
         raise ValueError(
@@ -645,11 +677,26 @@ def finalize_window_outputs(
                 if strip_inkling_envelope
                 else gen.raw_text
             )
-            funders_dicts, parse_err, strict_ok = parse_funders_dicts(
-                clean_raw,
-                strip_inkling_envelope=False,
-                stop_reason=gen.stop_reason,
-            )
+            if wire_codec == "ct1":
+                try:
+                    funders_dicts: list[dict[str, Any]] | None = (
+                        CompactTupleV1Codec.decode_to_dicts(clean_raw)
+                    )
+                except ValueError as exc:
+                    funders_dicts = None
+                    parse_err: str | None = f"ParseError: Invalid CT1 output: {exc}"
+                    strict_ok = False
+                else:
+                    clean_raw = orjson.dumps(funders_dicts).decode("utf-8")
+                    parse_err = None
+                    strict_ok = True
+            else:
+                funders_dicts, parse_err, strict_ok = parse_funders_dicts(
+                    clean_raw,
+                    strip_inkling_envelope=False,
+                    stop_reason=gen.stop_reason,
+                )
+
             if gen.stop_reason == "loop_guard" and parse_err is None:
                 funders_dicts = None
                 parse_err = "LoopGuardError: generation aborted due to repetition loop"

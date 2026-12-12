@@ -16,6 +16,7 @@ from typing import Any, Callable, Literal, Mapping
 import httpx
 
 from .serve import ServeConfig, build_serve_argv
+from .sm90.bootstrap import build_bootstrap_env
 
 logger = logging.getLogger(__name__)
 
@@ -324,10 +325,11 @@ class ManagedVllmServer:
 
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
         argv = build_serve_argv(self._cfg)
-        child_env = None
+        base_env = os.environ.copy()
         if self._env is not None:
-            child_env = os.environ.copy()
-            child_env.update(self._env)
+            base_env.update(self._env)
+        sm90_spec = self._cfg.engine.sm90_patches if self._cfg.engine is not None else None
+        child_env = build_bootstrap_env(sm90_spec, base_env)
 
         log_fh = self._log_path.open("wb")
         try:

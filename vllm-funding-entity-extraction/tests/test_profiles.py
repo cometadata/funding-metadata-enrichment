@@ -8,6 +8,7 @@ from funding_entity_extractor.profiles import (
     INKLING_MODEL_REPO,
     LEGACY_LLAMA_BRANCH,
     AssistantPrefillMode,
+    CudagraphV2Spec,
     DSparkMtpSpec,
     LoopGuardSpec,
     ModelProfile,
@@ -16,6 +17,7 @@ from funding_entity_extractor.profiles import (
     get_profile,
     list_profiles,
 )
+from funding_entity_extractor.sm90.spec import Sm90PatchSpec
 
 
 def test_list_and_get_registered_profiles():
@@ -42,11 +44,29 @@ def test_list_and_get_registered_profiles():
     assert inkling.budget.max_prompt_tokens == 20480
     assert inkling.engine.language_model_only is True
     assert inkling.engine.enable_prefix_caching is True
-    assert inkling.engine.max_num_seqs == 192
+    assert inkling.engine.max_num_seqs == 1024
     assert inkling.engine.max_num_batched_tokens == 16384
-    assert inkling.engine.speculative == DSparkMtpSpec(num_speculative_tokens=7)
+    assert inkling.engine.kv_cache_dtype == "auto"
+    assert inkling.engine.speculative == DSparkMtpSpec(
+        num_speculative_tokens=7,
+    )
     assert inkling.engine.cudagraph_mode == "AUTO"
-    assert inkling.engine.compilation_config_dict() is None
+    assert inkling.engine.cudagraph_v2 == CudagraphV2Spec(
+        cudagraph_mode="FULL_AND_PIECEWISE",
+        use_breakable_cudagraph=True,
+        max_prefill_tokens=16384,
+    )
+    assert inkling.engine.sm90_patches == Sm90PatchSpec.sm90_verified_default()
+    comp_cfg = inkling.engine.compilation_config_dict()
+    assert comp_cfg is not None
+    assert comp_cfg["cudagraph_mode"] == "FULL_AND_PIECEWISE"
+    assert comp_cfg["use_breakable_cudagraph"] is True
+    assert comp_cfg["max_decode_cudagraph_capture_requests"] == 1024
+    assert comp_cfg["max_decode_cudagraph_capture_tokens"] == 8192
+    assert comp_cfg["max_prefill_cudagraph_capture_tokens"] == 16384
+    assert "cudagraph_capture_sizes" not in comp_cfg
+    assert "max_cudagraph_capture_size" not in comp_cfg
+    assert inkling.wire_codec == "json"
     assert inkling.chat_template_kwargs_dict() == {"reasoning_effort": "none"}
     assert inkling.reasoning_parser == "inkling"
     assert inkling.assistant_prefill is AssistantPrefillMode.DIRECT_TEXT
@@ -127,7 +147,7 @@ def test_loop_guard_spec_validation():
     assert guard.enabled is True
 
     with pytest.raises(ValueError, match="loop guard"):
-        LoopGuardSpec(enabled=True, min_period_tokens=4, min_consecutive_repeats=6)
+        LoopGuardSpec(enabled=True, min_period_tokens=3, min_consecutive_repeats=6)
 
     with pytest.raises(ValueError, match="loop guard"):
         LoopGuardSpec(enabled=True, min_period_tokens=32, min_consecutive_repeats=2)
@@ -176,12 +196,22 @@ def test_vllm_engine_spec_resolved_capture_sizes_and_compilation_config():
 
 def test_inkling_kv_cache_dtype_guard():
     inkling = get_profile("inkling-2-mini")
-    ok_bf16 = replace(inkling, engine=replace(inkling.engine, kv_cache_dtype="bfloat16"))
-    assert ok_bf16.engine.kv_cache_dtype == "bfloat16"
-
+    for ok_dtype in ("auto", "bfloat16"):
+        ok_prof = replace(inkling, engine=replace(inkling.engine, kv_cache_dtype=ok_dtype))
+        assert ok_prof.engine.kv_cache_dtype == ok_dtype
     for bad_dtype in ("fp8", "fp8_e4m3", "fp8_e5m2"):
         with pytest.raises(ValueError, match="Inkling2 KV cache dtype must be 'auto' or 'bfloat16'"):
             replace(inkling, engine=replace(inkling.engine, kv_cache_dtype=bad_dtype))
+
+    unlocked = replace(
+        inkling,
+        engine=replace(inkling.engine, sm90_patches=Sm90PatchSpec.unit3_default()),
+    )
+    for ok_dtype in ("auto", "bfloat16", "fp8", "fp8_e4m3"):
+        ok_prof = replace(unlocked, engine=replace(unlocked.engine, kv_cache_dtype=ok_dtype))
+        assert ok_prof.engine.kv_cache_dtype == ok_dtype
+    with pytest.raises(ValueError, match="Inkling2 KV cache dtype must be 'auto' or 'bfloat16'"):
+        replace(unlocked, engine=replace(unlocked.engine, kv_cache_dtype="fp8_e5m2"))
 
 
 def test_vllm_engine_spec_and_profile_reject_invalid_values():

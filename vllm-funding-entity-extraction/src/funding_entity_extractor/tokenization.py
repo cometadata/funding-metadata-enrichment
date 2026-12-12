@@ -11,8 +11,13 @@ from typing import Any, Protocol, Sequence, runtime_checkable
 import orjson
 import tiktoken
 
+from .codecs import (
+    PromptTemplateKind,
+    VALID_PROMPT_TEMPLATES,
+    detect_model_prompt_template,
+)
 from .profiles import AssistantPrefillMode, TokenizerMode
-from .prompt import SYSTEM_PROMPT, USER_TEMPLATE
+from .prompt import CT1_SYSTEM_PROMPT, SYSTEM_PROMPT, USER_TEMPLATE
 
 INKLING_SPECIAL_TOKEN_START = 199998
 
@@ -49,6 +54,13 @@ INKLING_STATIC_PREFIX_135: tuple[int, ...] = (
 )
 INKLING_STATIC_PREFIX_137: tuple[int, ...] = INKLING_STATIC_PREFIX_135 + (25, 68014)
 
+INKLING_CT1_STATIC_PREFIX_62: tuple[int, ...] = (
+    INKLING_STATIC_PREFIX_135[:31] + INKLING_STATIC_PREFIX_135[104:]
+)
+INKLING_CT1_STATIC_PREFIX_64: tuple[int, ...] = INKLING_CT1_STATIC_PREFIX_62 + (25, 68014)
+assert len(INKLING_CT1_STATIC_PREFIX_62) == 62
+assert len(INKLING_CT1_STATIC_PREFIX_64) == 64
+
 INKLING_SUFFIX_DIRECT_TEXT: tuple[int, ...] = (
     int(InklingControlTokens.END_MESSAGE),
     int(InklingControlTokens.MESSAGE_MODEL),
@@ -84,9 +96,11 @@ _TRAILING_STOP_RE = re.compile(
 
 @runtime_checkable
 class OrdinaryBpeBackend(Protocol):
-    """Batch BPE encoder that never converts text substrings into special control IDs."""
+    """Batch BPE encoder/decoder that never converts text substrings into special control IDs."""
 
     def encode_ordinary_batch(self, texts: Sequence[str]) -> list[list[int]]: ...
+
+    def decode_ordinary_batch(self, token_batches: Sequence[Sequence[int]]) -> list[str]: ...
 
 
 @runtime_checkable
@@ -102,6 +116,8 @@ class TokenPromptEncoder(Protocol):
     def encode_prompt_ids_batch(self, statements: Sequence[str]) -> list[tuple[int, ...]]: ...
 
     def count_output_tokens(self, texts: Sequence[str]) -> list[int]: ...
+
+    def decode_output_ids_batch(self, token_batches: Sequence[Sequence[int]]) -> list[str]: ...
 
 
 def _extract_pretokenizer_regex(tokenizer_json_path: Path) -> str:
@@ -210,6 +226,14 @@ class TiktokenOrdinaryBpe:
             return []
         return self._encoding.encode_ordinary_batch(list(texts), num_threads=self._num_threads)
 
+    def decode_ordinary_batch(self, token_batches: Sequence[Sequence[int]]) -> list[str]:
+        if not token_batches:
+            return []
+        return self._encoding.decode_batch(
+            [list(batch) for batch in token_batches],
+            num_threads=self._num_threads,
+        )
+
 
 class NativeH200kOrdinaryBpe:
     """Optional native H200k ordinary encoder wrapping tml_renderers lazily."""
@@ -233,6 +257,14 @@ class NativeH200kOrdinaryBpe:
             return [list(ids) for ids in batch_fn(list(texts))]
         return [list(self._tokenizer.encode_ordinary(text)) for text in texts]
 
+    def decode_ordinary_batch(self, token_batches: Sequence[Sequence[int]]) -> list[str]:
+        if not token_batches:
+            return []
+        batch_fn = getattr(self._tokenizer, "decode_batch", None)
+        if callable(batch_fn):
+            return [str(text) for text in batch_fn([list(batch) for batch in token_batches])]
+        return [str(self._tokenizer.decode(list(batch))) for batch in token_batches]
+
 
 class InklingPromptEncoder:
     """Bit-exact Inkling 2 Mini prompt encoder with startup prefix and injection verification."""
@@ -243,11 +275,21 @@ class InklingPromptEncoder:
         *,
         prefill_mode: AssistantPrefillMode = AssistantPrefillMode.DIRECT_TEXT,
         verify_prefix: bool = True,
+        prompt_template: PromptTemplateKind = "stock_137",
     ) -> None:
         if not isinstance(prefill_mode, AssistantPrefillMode):
             raise TypeError(f"prefill_mode must be AssistantPrefillMode, got {prefill_mode!r}")
+        if prompt_template not in VALID_PROMPT_TEMPLATES:
+            raise ValueError(f"Unsupported prompt_template {prompt_template!r}")
         self._bpe = ordinary_bpe
         self._prefill_mode = prefill_mode
+        self._prompt_template: PromptTemplateKind = prompt_template
+        if prompt_template == "ct1_b64":
+            self._prefix_boundary = INKLING_CT1_STATIC_PREFIX_62
+            self._prefix_full = INKLING_CT1_STATIC_PREFIX_64
+        else:
+            self._prefix_boundary = INKLING_STATIC_PREFIX_135
+            self._prefix_full = INKLING_STATIC_PREFIX_137
         if prefill_mode is AssistantPrefillMode.DIRECT_TEXT:
             self._suffix = INKLING_SUFFIX_DIRECT_TEXT
             self._stop_token_ids = INKLING_STOP_IDS_DIRECT
@@ -269,14 +311,15 @@ class InklingPromptEncoder:
         encoded = self._bpe.encode_ordinary_batch(
             [
                 SYSTEM_PROMPT,
+                CT1_SYSTEM_PROMPT,
                 _EFFORT_ZERO_TEXT,
                 user_prefix_head,
                 user_prefix_full,
                 *_INJECTION_PROBES,
             ]
         )
-        sys_ids, effort_ids, head_ids, full_user_ids = encoded[:4]
-        probe_results = encoded[4:]
+        sys_ids, ct1_sys_ids, effort_ids, head_ids, full_user_ids = encoded[:5]
+        probe_results = encoded[5:]
 
         derived_135 = (
             int(InklingControlTokens.MESSAGE_SYSTEM),
@@ -316,6 +359,44 @@ class InklingPromptEncoder:
                 f"got {len(derived_137)} tokens instead of {len(INKLING_STATIC_PREFIX_137)}"
             )
 
+        derived_62 = (
+            int(InklingControlTokens.MESSAGE_SYSTEM),
+            int(InklingControlTokens.CONTENT_TEXT),
+            *ct1_sys_ids,
+            int(InklingControlTokens.END_MESSAGE),
+            int(InklingControlTokens.MESSAGE_SYSTEM),
+            int(InklingControlTokens.CONTENT_TEXT),
+            *effort_ids,
+            int(InklingControlTokens.END_MESSAGE),
+            int(InklingControlTokens.MESSAGE_USER),
+            int(InklingControlTokens.CONTENT_TEXT),
+            *head_ids,
+        )
+        if derived_62 != INKLING_CT1_STATIC_PREFIX_62:
+            raise ValueError(
+                "Tokenizer mismatch on 62-token Inkling CT1 static prefix; "
+                f"got {len(derived_62)} tokens instead of {len(INKLING_CT1_STATIC_PREFIX_62)}"
+            )
+
+        derived_64 = (
+            int(InklingControlTokens.MESSAGE_SYSTEM),
+            int(InklingControlTokens.CONTENT_TEXT),
+            *ct1_sys_ids,
+            int(InklingControlTokens.END_MESSAGE),
+            int(InklingControlTokens.MESSAGE_SYSTEM),
+            int(InklingControlTokens.CONTENT_TEXT),
+            *effort_ids,
+            int(InklingControlTokens.END_MESSAGE),
+            int(InklingControlTokens.MESSAGE_USER),
+            int(InklingControlTokens.CONTENT_TEXT),
+            *full_user_ids,
+        )
+        if derived_64 != INKLING_CT1_STATIC_PREFIX_64:
+            raise ValueError(
+                "Tokenizer mismatch on 64-token Inkling CT1 static prefix; "
+                f"got {len(derived_64)} tokens instead of {len(INKLING_CT1_STATIC_PREFIX_64)}"
+            )
+
         for probe, ids in zip(_INJECTION_PROBES, probe_results, strict=True):
             if not ids or any(tok >= INKLING_SPECIAL_TOKEN_START for tok in ids):
                 raise ValueError(
@@ -330,7 +411,14 @@ class InklingPromptEncoder:
         prefill_mode: AssistantPrefillMode = AssistantPrefillMode.DIRECT_TEXT,
         tokenizer_mode: TokenizerMode = "tiktoken",
         num_threads: int = 8,
+        verify_prefix: bool = True,
+        prompt_template: PromptTemplateKind | None = None,
     ) -> InklingPromptEncoder:
+        resolved_template = (
+            prompt_template
+            if prompt_template is not None
+            else detect_model_prompt_template(model_id_or_path, "stock_137")
+        )
         if tokenizer_mode == "native":
             backend: OrdinaryBpeBackend = NativeH200kOrdinaryBpe()
         elif tokenizer_mode == "tiktoken":
@@ -340,7 +428,16 @@ class InklingPromptEncoder:
             )
         else:
             raise ValueError(f"Unsupported tokenizer_mode {tokenizer_mode!r}")
-        return cls(backend, prefill_mode=prefill_mode, verify_prefix=True)
+        return cls(
+            backend,
+            prefill_mode=prefill_mode,
+            verify_prefix=verify_prefix,
+            prompt_template=resolved_template,
+        )
+
+    @property
+    def prompt_template(self) -> PromptTemplateKind:
+        return self._prompt_template
 
     @property
     def prefill_mode(self) -> AssistantPrefillMode:
@@ -377,9 +474,11 @@ class InklingPromptEncoder:
             )
 
         suffix = self._suffix
+        prefix_boundary = self._prefix_boundary
+        prefix_full = self._prefix_full
         prompts: list[tuple[int, ...]] = []
         for is_boundary, body_ids in zip(uses_boundary_prefix, encoded_bodies, strict=True):
-            prefix = INKLING_STATIC_PREFIX_135 if is_boundary else INKLING_STATIC_PREFIX_137
+            prefix = prefix_boundary if is_boundary else prefix_full
             prompts.append(prefix + tuple(body_ids) + suffix)
         return prompts
 
@@ -390,6 +489,32 @@ class InklingPromptEncoder:
         if not texts:
             return []
         return [len(ids) for ids in self._bpe.encode_ordinary_batch(texts)]
+
+    def decode_output_ids_batch(self, token_batches: Sequence[Sequence[int]]) -> list[str]:
+        """Strip Inkling special control/thinking token IDs and batch-decode via BPE."""
+        if not token_batches:
+            return []
+        cleaned = [strip_inkling_special_token_ids(batch) for batch in token_batches]
+        return self._bpe.decode_ordinary_batch(cleaned)
+
+
+def strip_inkling_special_token_ids(token_ids: Sequence[int]) -> list[int]:
+    """Drop Inkling control token IDs and thinking blocks before ordinary BPE decode."""
+    out: list[int] = []
+    in_thinking = False
+    thinking_id = int(InklingControlTokens.CONTENT_THINKING)
+    end_msg_id = int(InklingControlTokens.END_MESSAGE)
+    for tok in token_ids:
+        if in_thinking:
+            if tok == end_msg_id:
+                in_thinking = False
+            continue
+        if tok == thinking_id:
+            in_thinking = True
+            continue
+        if 0 <= tok < INKLING_SPECIAL_TOKEN_START:
+            out.append(tok)
+    return out
 
 
 def strip_inkling_envelope(raw_text: str) -> str:

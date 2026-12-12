@@ -12,6 +12,7 @@ from typing import Any, Callable, Coroutine, Iterable, Iterator, Sequence, TypeV
 
 import httpx
 
+from ..codecs import VALID_PROMPT_TEMPLATES, PromptTemplateKind
 from ..models import ChatPrompt, EncodedRequest, RawGeneration, StopReason, TokenPrompt
 from ..planner import WindowBatch
 from ..profiles import ModelProfile
@@ -676,9 +677,12 @@ class OnlineChatBackend:
         retry_initial_delay: float = 0.5,
         retry_max_delay: float = 30.0,
         retry_jitter: float = 0.5,
+        prompt_template: PromptTemplateKind = "stock_137",
     ) -> None:
         if concurrency <= 0 or max_retries <= 0 or max_in_flight_windows <= 0:
             raise ValueError("concurrency, retries, and window limits must be positive")
+        if prompt_template not in VALID_PROMPT_TEMPLATES:
+            raise ValueError(f"Unsupported prompt_template {prompt_template!r}")
         self._vllm_url = vllm_url
         self._served_name = served_name
         self._profile = profile
@@ -689,6 +693,7 @@ class OnlineChatBackend:
         self._retry_initial_delay = retry_initial_delay
         self._retry_max_delay = retry_max_delay
         self._retry_jitter = retry_jitter
+        self._prompt_template: PromptTemplateKind = prompt_template
 
     def open(self) -> None:
         return
@@ -773,7 +778,7 @@ class OnlineChatBackend:
                 messages = list(req.prompt.messages)
                 template_kwargs = req.prompt.chat_template_kwargs_dict() or default_template_kwargs
             else:
-                messages = build_messages(req.statement)
+                messages = build_messages(req.statement, prompt_template=self._prompt_template)
                 template_kwargs = default_template_kwargs
 
             body: dict[str, Any] = {

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Iterable, Iterator, Protocol, runtime_checkable
 
+from ..codecs import detect_model_prompt_template
 from ..models import RawGeneration
 from ..planner import WindowBatch
 from ..profiles import BackendKind, ModelProfile, VllmEngineSpec
@@ -31,6 +33,7 @@ class EngineMetricsSnapshot:
     selected_moe_kernel: str | None = None
     spec_decode_mean_acceptance_length: float | None = None
     prefix_cache_hit_rate: float | None = None
+    selected_sm90_patch_digest: str | None = None
 
 
 @runtime_checkable
@@ -64,7 +67,7 @@ class BackendConnectionSpec:
     long_context_concurrency: int = 32
     request_timeout: float = 300.0
     max_retries: int = 3
-    max_in_flight_windows: int = 2
+    max_in_flight_windows: int = 3
     engine: VllmEngineSpec | None = None
     max_model_len: int | None = None
     retry_initial_delay: float = 0.5
@@ -98,6 +101,26 @@ def open_backend(
     engine = spec.engine if spec.engine is not None else profile.engine
     served_name = spec.served_name or profile.served_name
 
+    if spec.kind in ("offline", "offline-async"):
+        raw_replicas = os.environ.get("INKLING_GPU_REPLICAS", "").strip()
+        env_replicas = int(raw_replicas) if raw_replicas else 0
+        if env_replicas < 0:
+            raise ValueError(f"INKLING_GPU_REPLICAS must be >= 0, got {env_replicas}")
+        n_replicas = env_replicas or engine.gpu_replicas
+        if n_replicas >= 2:
+            from .vllm_offline import MultiReplicaOfflineVllmBackend
+
+            return MultiReplicaOfflineVllmBackend(
+                backend_kind=spec.kind,
+                n_replicas=n_replicas,
+                profile=profile,
+                engine=engine,
+                model_path_or_repo=spec.model_path_or_repo,
+                max_model_len=spec.max_model_len,
+                max_in_flight_windows=spec.max_in_flight_windows,
+                token_encoder=token_encoder,
+            )
+
     if spec.kind == "offline":
         from .vllm_offline import OfflineVllmBackend
 
@@ -106,6 +129,7 @@ def open_backend(
             engine=engine,
             model_path_or_repo=spec.model_path_or_repo,
             max_model_len=spec.max_model_len,
+            token_encoder=token_encoder,
         )
 
     if spec.kind == "offline-async":
@@ -117,6 +141,7 @@ def open_backend(
             model_path_or_repo=spec.model_path_or_repo,
             max_model_len=spec.max_model_len,
             max_in_flight_windows=spec.max_in_flight_windows,
+            token_encoder=token_encoder,
         )
 
     if spec.kind == "completions":
@@ -152,6 +177,7 @@ def open_backend(
             retry_initial_delay=spec.retry_initial_delay,
             retry_max_delay=spec.retry_max_delay,
             retry_jitter=spec.retry_jitter,
+            prompt_template=detect_model_prompt_template(spec.model_path_or_repo, "stock_137"),
         )
 
     raise ValueError(f"Unsupported backend kind: {spec.kind!r}")

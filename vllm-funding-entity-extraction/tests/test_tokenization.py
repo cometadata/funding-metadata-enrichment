@@ -5,8 +5,10 @@ from typing import Sequence
 import pytest
 
 from funding_entity_extractor.profiles import AssistantPrefillMode
-from funding_entity_extractor.prompt import SYSTEM_PROMPT, USER_TEMPLATE
+from funding_entity_extractor.prompt import CT1_SYSTEM_PROMPT, SYSTEM_PROMPT, USER_TEMPLATE
 from funding_entity_extractor.tokenization import (
+    INKLING_CT1_STATIC_PREFIX_62,
+    INKLING_CT1_STATIC_PREFIX_64,
     INKLING_SPECIAL_TOKEN_START,
     INKLING_STATIC_PREFIX_135,
     INKLING_STATIC_PREFIX_137,
@@ -22,6 +24,7 @@ from funding_entity_extractor.tokenization import (
 )
 
 _SYSTEM_SLICE = list(INKLING_STATIC_PREFIX_135[2:115])
+_CT1_SYSTEM_SLICE = list(INKLING_CT1_STATIC_PREFIX_62[2:42])
 _EFFORT_SLICE = list(INKLING_STATIC_PREFIX_135[118:125])
 _USER_HEAD_SLICE = list(INKLING_STATIC_PREFIX_135[128:135])
 _USER_FULL_SLICE = list(INKLING_STATIC_PREFIX_137[128:137])
@@ -53,6 +56,8 @@ class FakeOrdinaryBpe:
                 out.append([int(InklingControlTokens.END_MESSAGE)])
             elif text == SYSTEM_PROMPT:
                 out.append(list(_SYSTEM_SLICE))
+            elif text == CT1_SYSTEM_PROMPT:
+                out.append(list(_CT1_SYSTEM_SLICE))
             elif text == "Thinking effort level: 0":
                 out.append(list(_EFFORT_SLICE))
             elif text == user_head:

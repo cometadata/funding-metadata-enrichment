@@ -97,6 +97,7 @@ from funding_entity_extractor.backends import InferenceBackend
 from funding_entity_extractor.eval_runner import EvalConfig, EvalGateReport, run_eval_suite
 from funding_entity_extractor.profiles import (
     INKLING_MODEL_REPO,
+    CudagraphV2Spec,
     DSparkMtpSpec,
     LoopGuardSpec,
     ModelProfile,
@@ -114,6 +115,7 @@ from funding_entity_extractor.runtime import (
 )
 from funding_entity_extractor.schema import TextFieldMode, validate_input_schema
 from funding_entity_extractor.serve import ServeConfig
+from funding_entity_extractor.sm90.spec import Sm90PatchSpec
 from funding_entity_extractor.tokenization import TokenPromptEncoder
 
 
@@ -156,6 +158,12 @@ def _add_engine_and_server_flags(parser: argparse.ArgumentParser, prof: ModelPro
         default=eng.speculative is not None,
         help="Enable or disable Inkling2 DSpark MTP (num_speculative_tokens=7).",
     )
+    parser.add_argument(
+        "--sm90-patches",
+        action=argparse.BooleanOptionalAction,
+        default=bool(eng.sm90_patches is not None and eng.sm90_patches.enabled),
+        help="Enable or disable Hopper SM90 W8A8 FP8 and kernel runtime patches.",
+    )
     parser.add_argument("--max-num-seqs", type=int, default=eng.max_num_seqs)
     parser.add_argument("--max-num-batched-tokens", type=int, default=eng.max_num_batched_tokens)
     parser.add_argument(
@@ -168,6 +176,12 @@ def _add_engine_and_server_flags(parser: argparse.ArgumentParser, prof: ModelPro
     parser.add_argument("--max-tokens", type=int, default=prof.budget.max_output_tokens)
     parser.add_argument("--gpu-memory-utilization", type=float, default=eng.gpu_memory_utilization)
     parser.add_argument("--tensor-parallel-size", type=int, default=eng.tensor_parallel_size)
+    parser.add_argument(
+        "--gpu-replicas",
+        type=int,
+        default=eng.gpu_replicas,
+        help="Number of co-resident offline vLLM engine replicas on the GPU.",
+    )
     parser.add_argument("--enforce-eager", action="store_true", default=eng.enforce_eager)
     parser.add_argument("--cudagraph-mode", choices=_CUDAGRAPH_CHOICES, default=eng.cudagraph_mode)
     parser.add_argument("--loop-guard", action="store_true", default=eng.loop_guard.enabled)
@@ -218,7 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--shard-index", type=int, default=0)
     _add_engine_and_server_flags(s, prof)
     s.add_argument("--write-batch-size", type=int, default=256)
-    s.add_argument("--window-max-rows", type=int, default=4096)
+    s.add_argument("--window-max-rows", type=int, default=16384)
     s.add_argument("--log-every", type=int, default=50)
     s.add_argument("--no-resume", action="store_true", default=False)
     s.add_argument(
@@ -309,12 +323,22 @@ def _parse_baselines(raw_baselines: Sequence[str]) -> dict[str, Path]:
 
 def _build_engine_spec(args: argparse.Namespace, prof: ModelProfile) -> VllmEngineSpec:
     base = prof.engine
-    speculative = DSparkMtpSpec(num_speculative_tokens=7) if args.dspark_mtp else None
+    speculative = (
+        base.speculative
+        if (args.dspark_mtp and base.speculative is not None)
+        else (DSparkMtpSpec(num_speculative_tokens=7) if args.dspark_mtp else None)
+    )
     loop_guard = LoopGuardSpec(
         enabled=bool(args.loop_guard),
         min_period_tokens=base.loop_guard.min_period_tokens,
         min_consecutive_repeats=base.loop_guard.min_consecutive_repeats,
     )
+    sm90_enabled = getattr(
+        args,
+        "sm90_patches",
+        bool(base.sm90_patches is not None and base.sm90_patches.enabled),
+    )
+    sm90_patches = base.sm90_patches if sm90_enabled else None
     return VllmEngineSpec(
         dtype=base.dtype,
         gpu_memory_utilization=args.gpu_memory_utilization,
@@ -325,12 +349,15 @@ def _build_engine_spec(args: argparse.Namespace, prof: ModelProfile) -> VllmEngi
         enforce_eager=args.enforce_eager,
         cudagraph_mode=args.cudagraph_mode,
         cudagraph_capture_sizes=base.cudagraph_capture_sizes,
+        cudagraph_v2=base.cudagraph_v2,
+        sm90_patches=sm90_patches,
         kv_cache_dtype=base.kv_cache_dtype,
         kv_cache_dtype_skip_layers=base.kv_cache_dtype_skip_layers,
         enable_prefix_caching=args.enable_prefix_caching,
         speculative=speculative,
         loop_guard=loop_guard,
         api_server_count=base.api_server_count,
+        gpu_replicas=getattr(args, "gpu_replicas", base.gpu_replicas),
         seed=base.seed,
         extra_args=base.extra_args,
     )
@@ -608,6 +635,7 @@ def _combine_crash_resume_telemetry(
         prompt_tokens_per_sec=total_prompt / safe_wall,
         completion_tokens_per_sec=total_completion / safe_wall,
         engine_metrics=resumed.engine_metrics,
+        inference_wall_seconds=first.inference_wall_seconds + resumed.inference_wall_seconds,
     )
 
 
@@ -694,6 +722,24 @@ def run_shard(
 
                 if backend_override is None and args.backend not in _ONLINE_BACKENDS:
                     half_metrics_file = out_dir / "half_pass_metrics.json"
+                    cg_v2_payload = (
+                        {
+                            "cudagraph_mode": engine.cudagraph_v2.cudagraph_mode,
+                            "use_breakable_cudagraph": engine.cudagraph_v2.use_breakable_cudagraph,
+                            "max_decode_requests": engine.cudagraph_v2.max_decode_requests,
+                            "max_prefill_tokens": engine.cudagraph_v2.max_prefill_tokens,
+                        }
+                        if engine.cudagraph_v2 is not None
+                        else None
+                    )
+                    sm90_payload = (
+                        engine.sm90_patches.to_dict() if engine.sm90_patches is not None else None
+                    )
+                    dspark_kv = (
+                        engine.speculative.kv_cache_dtype
+                        if engine.speculative is not None
+                        else None
+                    )
                     child_cmd = [
                         sys.executable,
                         "-u",
@@ -703,11 +749,14 @@ def run_shard(
                             f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); "
                             "import inkling_hf_job as m; "
                             "from pathlib import Path; "
-                            "from funding_entity_extractor.profiles import DSparkMtpSpec, LoopGuardSpec, VllmEngineSpec, get_profile; "
+                            "from funding_entity_extractor.profiles import CudagraphV2Spec, DSparkMtpSpec, LoopGuardSpec, VllmEngineSpec, get_profile; "
+                            "from funding_entity_extractor.sm90.spec import Sm90PatchSpec; "
                             "from funding_entity_extractor.run_driver import RunConfig, execute_parquet_pipeline; "
                             "payload = json.loads(sys.argv[1]); "
                             "prof = get_profile('inkling-2-mini'); "
                             "base = prof.engine; "
+                            "cg_v2 = CudagraphV2Spec(**payload['cudagraph_v2']) if payload.get('cudagraph_v2') is not None else None; "
+                            "sm90 = Sm90PatchSpec.from_dict(payload['sm90_patches']) if payload.get('sm90_patches') is not None else None; "
                             "eng = VllmEngineSpec("
                             "dtype=base.dtype, "
                             "gpu_memory_utilization=payload['gpu_memory_utilization'], "
@@ -718,12 +767,16 @@ def run_shard(
                             "enforce_eager=payload['enforce_eager'], "
                             "cudagraph_mode=payload['cudagraph_mode'], "
                             "cudagraph_capture_sizes=base.cudagraph_capture_sizes, "
+                            "cudagraph_v2=cg_v2, "
+                            "sm90_patches=sm90, "
                             "kv_cache_dtype=base.kv_cache_dtype, "
                             "kv_cache_dtype_skip_layers=base.kv_cache_dtype_skip_layers, "
                             "enable_prefix_caching=payload['enable_prefix_caching'], "
-                            "speculative=DSparkMtpSpec(7) if payload['dspark_mtp'] else None, "
+                            "speculative=DSparkMtpSpec(7, draft_sample_method=(base.speculative.draft_sample_method if base.speculative else 'greedy'), kv_cache_dtype=payload.get('dspark_kv_cache_dtype')) if payload['dspark_mtp'] else None, "
                             "loop_guard=LoopGuardSpec(enabled=payload['loop_guard']), "
-                            "api_server_count=base.api_server_count, seed=base.seed, extra_args=base.extra_args); "
+                            "api_server_count=base.api_server_count, "
+                            "gpu_replicas=payload.get('gpu_replicas', base.gpu_replicas), "
+                            "seed=base.seed, extra_args=base.extra_args); "
                             "cfg = RunConfig.for_profile('inkling-2-mini', "
                             "input=payload['input'], output=payload['output'], "
                             "text_field=payload['text_field'], row_id_fields=payload['row_id_fields'], "
@@ -761,12 +814,16 @@ def run_shard(
                                 "http_micro_batch_size": args.http_micro_batch_size,
                                 "gpu_memory_utilization": args.gpu_memory_utilization,
                                 "tensor_parallel_size": args.tensor_parallel_size,
+                                "gpu_replicas": args.gpu_replicas,
                                 "max_num_seqs": args.max_num_seqs,
                                 "max_num_batched_tokens": args.max_num_batched_tokens,
                                 "enforce_eager": bool(args.enforce_eager),
                                 "cudagraph_mode": args.cudagraph_mode,
+                                "cudagraph_v2": cg_v2_payload,
+                                "sm90_patches": sm90_payload,
                                 "enable_prefix_caching": bool(args.enable_prefix_caching),
                                 "dspark_mtp": bool(args.dspark_mtp),
+                                "dspark_kv_cache_dtype": dspark_kv,
                                 "loop_guard": bool(args.loop_guard),
                                 "metrics_json_path": str(half_metrics_file),
                             }
@@ -802,6 +859,7 @@ def run_shard(
                         prompt_tokens_per_sec=hd["prompt_tokens_per_sec"],
                         completion_tokens_per_sec=hd["completion_tokens_per_sec"],
                         engine_metrics=EngineMetricsSnapshot(**em),
+                        inference_wall_seconds=hd.get("inference_wall_seconds", 0.0),
                     )
                 else:
                     half_tel = execute_parquet_pipeline(
@@ -876,11 +934,13 @@ def run_shard(
             else cuda_gpu_name
         )
 
-    inf_wall = max(
-        1e-9,
-        telemetry.wall_seconds - telemetry.engine_metrics.model_load_seconds,
+    inf_wall = (
+        telemetry.inference_wall_seconds
+        if telemetry.inference_wall_seconds > 0
+        else max(1e-9, telemetry.wall_seconds - telemetry.engine_metrics.model_load_seconds)
     )
     metrics_payload: dict[str, Any] = {
+        **telemetry.to_dict(),
         "command": "shard",
         "run_name": run_name,
         "profile": prof.name,
@@ -891,7 +951,6 @@ def run_shard(
         "inference_wall_seconds": inf_wall,
         "inference_statements_per_sec": telemetry.total_statements / inf_wall,
         "inference_completion_tokens_per_sec": telemetry.total_completion_tokens / inf_wall,
-        **telemetry.to_dict(),
     }
     if crash_resume_info is not None:
         metrics_payload["crash_resume_verification"] = crash_resume_info
@@ -921,6 +980,7 @@ def run_shard(
         "max_tokens": args.max_tokens,
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "tensor_parallel_size": args.tensor_parallel_size,
+        "gpu_replicas": args.gpu_replicas,
         "enforce_eager": bool(args.enforce_eager),
         "cudagraph_mode": args.cudagraph_mode,
         "verify_crash_resume": bool(args.verify_crash_resume),
@@ -1119,11 +1179,16 @@ def run_eval(
         )
 
     safe_wall = report.wall_seconds if report.wall_seconds > 0 else 1e-9
-    inf_wall = max(1e-9, report.wall_seconds - report.engine_metrics.model_load_seconds)
+    inf_wall = (
+        report.inference_wall_seconds
+        if report.inference_wall_seconds > 0
+        else max(1e-9, report.wall_seconds - report.engine_metrics.model_load_seconds)
+    )
     bootstrap_cis = _extract_bootstrap_cis(report.evaluate_report_path)
     per_suite_scores = _extract_per_suite_scores(report.evaluate_report_path)
 
     summary: dict[str, Any] = {
+        **report.to_dict(),
         "command": "eval",
         "profile": prof.name,
         "model": args.model,
@@ -1142,7 +1207,6 @@ def run_eval(
         "inference_completion_tokens_per_sec": report.total_completion_tokens / inf_wall,
         "per_suite_scores": per_suite_scores,
         "bootstrap_cis": bootstrap_cis,
-        **report.to_dict(),
     }
 
     _print_benchmark_json(summary)

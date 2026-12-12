@@ -6,6 +6,7 @@ def test_public_api_imports():
         LEGACY_LLAMA_BRANCH,
         AssistantPrefillMode,
         Award,
+        CudagraphV2Spec,
         DSparkMtpSpec,
         EvalConfig,
         EvalGateReport,
@@ -18,6 +19,7 @@ def test_public_api_imports():
         RunConfig,
         RunTelemetry,
         SYSTEM_PROMPT,
+        Sm90PatchSpec,
         StatementExtraction,
         TokenBudget,
         USER_TEMPLATE,
@@ -47,5 +49,7 @@ def test_public_api_imports():
     assert DEFAULT_PROFILE == "inkling-2-mini"
     assert LEGACY_LLAMA_BRANCH == "llama-3.1-8b-funding-entity-extraction"
     assert len(V5_EVAL_SUITES) == 9
+    assert CudagraphV2Spec().use_breakable_cudagraph is True
+    assert Sm90PatchSpec.unit1_default().enabled is True
     assert "vllm" not in sys.modules
     assert "torch" not in sys.modules

@@ -10,6 +10,7 @@ from typing import Any, Mapping
 
 import httpx
 
+from .codecs import PromptTemplateKind
 from .models import StatementExtraction, parse_funders_json
 from .profiles import DEFAULT_PROFILE, get_profile
 from .prompt import build_messages
@@ -46,10 +47,11 @@ async def _post_chat_completions(
     max_tokens: int,
     request_timeout: float,
     chat_template_kwargs: Mapping[str, object] | None = None,
+    prompt_template: PromptTemplateKind = "stock_137",
 ) -> httpx.Response:
     body: dict[str, Any] = {
         "model": served_name,
-        "messages": build_messages(statement),
+        "messages": build_messages(statement, prompt_template=prompt_template),
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
@@ -157,6 +159,7 @@ async def extract_one(
     max_retries: int = 3,
     max_input_chars: int | None = None,
     chat_template_kwargs: Mapping[str, object] | None = None,
+    prompt_template: PromptTemplateKind = "stock_137",
 ) -> StatementExtraction:
     """Send one chat-completion for one statement and return a StatementExtraction.
 
@@ -187,6 +190,7 @@ async def extract_one(
                 max_tokens=max_tokens,
                 request_timeout=request_timeout,
                 chat_template_kwargs=chat_template_kwargs,
+                prompt_template=prompt_template,
             )
             return _parse_chat_response(resp, t0=t0, strip_inkling=True)
         except Exception as exc:
@@ -219,6 +223,7 @@ async def extract_statements(
     max_input_chars: int | None = None,
     profile: str | None = DEFAULT_PROFILE,
     chat_template_kwargs: Mapping[str, object] | None = None,
+    prompt_template: PromptTemplateKind = "stock_137",
 ) -> list[StatementExtraction]:
     """Run extraction over statements using a fixed worker pool with bounded concurrency.
 
@@ -318,6 +323,7 @@ async def extract_statements(
                             max_tokens=max_tokens,
                             request_timeout=request_timeout,
                             chat_template_kwargs=resolved_kwargs,
+                            prompt_template=prompt_template,
                         )
                     results[idx] = _parse_chat_response(
                         resp,

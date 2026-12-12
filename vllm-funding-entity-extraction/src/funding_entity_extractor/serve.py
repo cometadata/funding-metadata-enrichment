@@ -12,6 +12,7 @@ import logging
 import os
 
 from .profiles import DEFAULT_PROFILE, VllmEngineSpec, get_profile
+from .sm90.bootstrap import build_bootstrap_env
 
 logger = logging.getLogger(__name__)
 
@@ -155,8 +156,10 @@ def build_serve_argv(cfg: ServeConfig) -> list[str]:
 
 
 def run_serve(cfg: ServeConfig) -> int:
-    """Exec `vllm serve` with the composed argv. Does not return on success."""
+    """Exec `vllm serve` with the composed argv and SM90 bootstrap env."""
     argv = build_serve_argv(cfg)
-    logger.info("execvp: %s", " ".join(argv))
-    os.execvp("vllm", argv)
-    return 1  # execvp does not return on success
+    sm90_spec = cfg.engine.sm90_patches if cfg.engine is not None else None
+    env = build_bootstrap_env(sm90_spec, os.environ)
+    logger.info("execvpe: %s", " ".join(argv))
+    os.execvpe("vllm", argv, env)
+    return 1  # execvpe does not return on success

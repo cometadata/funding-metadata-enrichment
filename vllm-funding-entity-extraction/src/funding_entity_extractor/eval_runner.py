@@ -19,6 +19,7 @@ from .backends import (
     InferenceBackend,
     open_backend,
 )
+from .codecs import read_model_wire_manifest
 from .models import extract_eval_funders
 from .planner import WindowLimits, WindowPlanner, finalize_window_outputs
 from .profiles import (
@@ -254,6 +255,7 @@ class EvalGateReport:
     completion_tokens_per_sec: float
     engine_metrics: EngineMetricsSnapshot
     evaluate_report_path: Path | None
+    inference_wall_seconds: float = 0.0
 
     @property
     def exit_code(self) -> int:
@@ -275,6 +277,7 @@ class EvalGateReport:
             "ownership_exact_rate": self.ownership_exact_rate,
             "ownership_link_f1": self.ownership_link_f1,
             "wall_seconds": self.wall_seconds,
+            "inference_wall_seconds": self.inference_wall_seconds,
             "total_prompt_tokens": self.total_prompt_tokens,
             "total_completion_tokens": self.total_completion_tokens,
             "completion_tokens_per_sec": self.completion_tokens_per_sec,
@@ -732,6 +735,12 @@ def run_eval_suite(
     profile = get_profile(cfg.profile)
     engine_spec = cfg.engine if cfg.engine is not None else profile.engine
     budget = _build_eval_budget(cfg, profile.budget)
+    wire_manifest = read_model_wire_manifest(
+        cfg.model_path_or_repo,
+        default_wire_codec=profile.wire_codec,
+    )
+    effective_wire_codec = wire_manifest.wire_codec
+    effective_prompt_template = wire_manifest.prompt_template
 
     resolved_encoder = token_encoder
     needs_token_encoder = cfg.backend in ("offline", "offline-async", "completions")
@@ -746,6 +755,7 @@ def run_eval_suite(
             cfg.model_path_or_repo or profile.model_repo,
             prefill_mode=prefill_mode,
             tokenizer_mode=tok_mode,
+            prompt_template=effective_prompt_template,
         )
     if needs_token_encoder and resolved_encoder is None:
         raise ValueError(
@@ -768,6 +778,7 @@ def run_eval_suite(
         stop_token_ids=profile.stop_token_ids,
         enable_dedup=cfg.enable_dedup,
         cache=None,
+        prompt_template=effective_prompt_template,
     )
 
     planned = planner.plan_flat_statements(
@@ -796,6 +807,7 @@ def run_eval_suite(
         backend = open_backend(conn_spec, profile=profile, token_encoder=resolved_encoder)
 
     backend.open()
+    t_infer_start = time.perf_counter()
     try:
         completed_list = list(backend.generate_windows([planned.batch]))
         if len(completed_list) != 1:
@@ -803,16 +815,17 @@ def run_eval_suite(
                 f"Expected 1 CompletedWindow for eval batch, got {len(completed_list)}"
             )
         completed = completed_list[0]
+        _, flat_parsed = finalize_window_outputs(
+            planned,
+            completed.generations,
+            strip_inkling_envelope=profile.uses_inkling_envelope,
+            cache=None,
+            wire_codec=effective_wire_codec,
+        )
+        inference_wall_seconds = time.perf_counter() - t_infer_start
         engine_metrics = backend.metrics_snapshot()
     finally:
         backend.close()
-
-    _, flat_parsed = finalize_window_outputs(
-        planned,
-        completed.generations,
-        strip_inkling_envelope=profile.uses_inkling_envelope,
-        cache=None,
-    )
     if len(flat_parsed) != total_rows:
         raise RuntimeError(
             f"Scattered {len(flat_parsed)} eval predictions for {total_rows} gold rows"
@@ -949,6 +962,7 @@ def run_eval_suite(
         completion_tokens_per_sec=total_completion_tokens / safe_wall,
         engine_metrics=engine_metrics,
         evaluate_report_path=evaluate_report_path,
+        inference_wall_seconds=inference_wall_seconds,
     )
 
     if cfg.evaluate_script is None and cfg.report_json_path is not None:

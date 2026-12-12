@@ -225,7 +225,7 @@ def test_inkling_cli_parsing_shard_and_eval_defaults():
     assert shard_args.command == "shard"
     assert shard_args.backend == "offline"
     assert shard_args.dspark_mtp is True
-    assert shard_args.max_num_seqs == 192
+    assert shard_args.max_num_seqs == 1024
     assert shard_args.max_num_batched_tokens == 16384
     assert shard_args.enable_prefix_caching is True
     assert shard_args.text_field == "predicted_statements"
@@ -739,4 +739,93 @@ def test_inkling_shard_spawn_server_no_dspark_mtp_and_atomic_hub_upload(
     summary = _extract_benchmark_json(capsys.readouterr().out)
     assert summary["backend"] == "completions"
     assert summary["rows_written"] == 5
+    assert summary["inference_wall_seconds"] > 0
+
+
+def test_inkling_combine_crash_resume_telemetry_sums_inference_wall():
+    from funding_entity_extractor.run_driver import RunTelemetry
+
+    em = EngineMetricsSnapshot("offline", "v1", "H200", 50000.0, 20.0, selected_sm90_patch_digest="abc123")
+    t1 = RunTelemetry(
+        rows_seen=5,
+        rows_skipped_resume=0,
+        rows_written=5,
+        total_statements=10,
+        unique_statements=8,
+        cache_hits=0,
+        within_window_dedup_hits=2,
+        rejected_too_long=0,
+        parse_ok=10,
+        nonempty_funders=9,
+        error_counts={},
+        total_prompt_tokens=1000,
+        total_completion_tokens=500,
+        wall_seconds=30.0,
+        rows_per_sec=5 / 30.0,
+        statements_per_sec=10 / 30.0,
+        prompt_tokens_per_sec=1000 / 30.0,
+        completion_tokens_per_sec=500 / 30.0,
+        engine_metrics=em,
+        inference_wall_seconds=4.5,
+    )
+    t2 = RunTelemetry(
+        rows_seen=10,
+        rows_skipped_resume=5,
+        rows_written=5,
+        total_statements=12,
+        unique_statements=10,
+        cache_hits=1,
+        within_window_dedup_hits=1,
+        rejected_too_long=0,
+        parse_ok=12,
+        nonempty_funders=11,
+        error_counts={},
+        total_prompt_tokens=1200,
+        total_completion_tokens=600,
+        wall_seconds=28.0,
+        rows_per_sec=5 / 28.0,
+        statements_per_sec=12 / 28.0,
+        prompt_tokens_per_sec=1200 / 28.0,
+        completion_tokens_per_sec=600 / 28.0,
+        engine_metrics=em,
+        inference_wall_seconds=5.5,
+    )
+    combined = inkling_hf_job._combine_crash_resume_telemetry(t1, t2)
+    assert combined.inference_wall_seconds == pytest.approx(10.0)
+    assert combined.engine_metrics.selected_sm90_patch_digest == "abc123"
+    assert inkling_hf_job._build_engine_spec(
+        inkling_hf_job.parse_args(["shard", "--input-path", "/tmp/x.parquet"]),
+        inkling_hf_job.get_profile("inkling-2-mini"),
+    ).cudagraph_v2 is not None
+    assert inkling_hf_job._build_engine_spec(
+        inkling_hf_job.parse_args(["shard", "--input-path", "/tmp/x.parquet"]),
+        inkling_hf_job.get_profile("inkling-2-mini"),
+    ).gpu_replicas == 1
+
+    shard_dp2 = inkling_hf_job.parse_args(
+        ["shard", "--input-path", "/tmp/x.parquet", "--gpu-replicas", "2"]
+    )
+    assert shard_dp2.gpu_replicas == 2
+    assert (
+        inkling_hf_job._build_engine_spec(
+            shard_dp2, inkling_hf_job.get_profile("inkling-2-mini")
+        ).gpu_replicas
+        == 2
+    )
+
+    eval_dp2 = inkling_hf_job.parse_args(
+        ["eval", "--splits-dir", "/tmp/splits", "--gpu-replicas", "2"]
+    )
+    assert eval_dp2.gpu_replicas == 2
+    assert (
+        inkling_hf_job._build_engine_spec(
+            eval_dp2, inkling_hf_job.get_profile("inkling-2-mini")
+        ).gpu_replicas
+        == 2
+    )
+    assert inkling_hf_job._build_engine_spec(
+        inkling_hf_job.parse_args(["shard", "--input-path", "/tmp/x.parquet"]),
+        inkling_hf_job.get_profile("inkling-2-mini"),
+    ).sm90_patches == inkling_hf_job.Sm90PatchSpec.sm90_verified_default()
+
 

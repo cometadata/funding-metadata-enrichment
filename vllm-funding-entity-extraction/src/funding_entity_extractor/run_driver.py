@@ -13,6 +13,8 @@ import threading
 import time
 from typing import Any, Iterator, Sequence
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .backends import (
@@ -21,6 +23,7 @@ from .backends import (
     InferenceBackend,
     open_backend,
 )
+from .codecs import read_model_wire_manifest
 from .parquet_io import (
     ResumeState,
     WindowedParquetSink,
@@ -93,16 +96,16 @@ class RunConfig:
     min_output_reserve: int | None = None
     tokenizer_mode: TokenizerMode | None = None
     assistant_prefill: AssistantPrefillMode | None = None
-    window_max_rows: int = 4096
-    window_max_unique_statements: int = 8192
+    window_max_rows: int = 16384
+    window_max_unique_statements: int = 16384
     window_max_prompt_tokens: int = 4_000_000
     long_context_token_threshold: int = 4096
     dedup_cache_size: int = 65_536
     enable_dedup: bool = True
-    enable_ljf_sort: bool = True
+    enable_ljf_sort: bool = False
     http_micro_batch_size: int = 24
     long_context_concurrency: int = 32
-    max_in_flight_windows: int = 2
+    max_in_flight_windows: int = 3
     engine: VllmEngineSpec | None = None
     metrics_json_path: str | None = None
 
@@ -133,16 +136,16 @@ class RunConfig:
         min_output_reserve: int | None = None,
         tokenizer_mode: TokenizerMode | None = None,
         assistant_prefill: AssistantPrefillMode | None = None,
-        window_max_rows: int = 4096,
-        window_max_unique_statements: int = 8192,
+        window_max_rows: int = 16384,
+        window_max_unique_statements: int = 16384,
         window_max_prompt_tokens: int = 4_000_000,
         long_context_token_threshold: int = 4096,
         dedup_cache_size: int = 65_536,
         enable_dedup: bool = True,
-        enable_ljf_sort: bool = True,
+        enable_ljf_sort: bool = False,
         http_micro_batch_size: int = 24,
         long_context_concurrency: int = 32,
-        max_in_flight_windows: int = 2,
+        max_in_flight_windows: int = 3,
         engine: VllmEngineSpec | None = None,
         metrics_json_path: str | None = None,
     ) -> RunConfig:
@@ -221,6 +224,7 @@ class RunTelemetry:
     prompt_tokens_per_sec: float
     completion_tokens_per_sec: float
     engine_metrics: EngineMetricsSnapshot
+    inference_wall_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -238,6 +242,7 @@ class RunTelemetry:
             "total_prompt_tokens": self.total_prompt_tokens,
             "total_completion_tokens": self.total_completion_tokens,
             "wall_seconds": self.wall_seconds,
+            "inference_wall_seconds": self.inference_wall_seconds,
             "rows_per_sec": self.rows_per_sec,
             "statements_per_sec": self.statements_per_sec,
             "prompt_tokens_per_sec": self.prompt_tokens_per_sec,
@@ -263,6 +268,28 @@ def _is_nonempty_text_value(value: Any, mode: TextFieldMode) -> bool:
     return False
 
 
+def _nonempty_row_mask(arr: pa.Array, mode: TextFieldMode) -> pa.Array:
+    """Compute a non-null boolean mask of rows with at least one non-empty statement."""
+    if mode is TextFieldMode.SCALAR_STRING:
+        return pc.fill_null(pc.greater(pc.utf8_length(arr), 0), False)
+
+    has_items = pc.fill_null(pc.greater(pc.list_value_length(arr), 0), False)
+    if int(pc.sum(has_items).as_py() or 0) == 0:
+        return has_items
+
+    flat = pc.list_flatten(arr)
+    flat_nonempty = pc.fill_null(pc.greater(pc.utf8_length(flat), 0), False)
+    if len(flat) > 0 and bool(pc.all(flat_nonempty).as_py()):
+        return has_items
+
+    py_mask = has_items.to_pylist()
+    raw_vals = arr.to_pylist()
+    for idx, is_cand in enumerate(py_mask):
+        if is_cand:
+            py_mask[idx] = _is_nonempty_text_value(raw_vals[idx], mode)
+    return pa.array(py_mask, type=pa.bool_())
+
+
 def _prescan_input_counts(
     input_path: Path,
     *,
@@ -271,23 +298,28 @@ def _prescan_input_counts(
     row_id_fields: tuple[str, ...],
     completed_keys: frozenset[tuple[Any, ...]],
 ) -> tuple[int, int, int]:
-    """Return (nonempty_rows_seen, rows_skipped_resume, unseen_rows) via columnar scan."""
-    cols = list(dict.fromkeys([*row_id_fields, text_field]))
+    """Return (nonempty_rows_seen, rows_skipped_resume, unseen_rows) via vectorized scan."""
     pf = pq.ParquetFile(str(input_path))
     rows_seen = 0
     rows_skipped = 0
 
+    if not completed_keys:
+        for batch in pf.iter_batches(columns=[text_field]):
+            mask = _nonempty_row_mask(batch.column(text_field), mode)
+            rows_seen += int(pc.sum(mask).as_py() or 0)
+        return rows_seen, 0, rows_seen
+
+    cols = list(dict.fromkeys([*row_id_fields, text_field]))
     for batch in pf.iter_batches(columns=cols):
-        text_col = batch.column(text_field).to_pylist()
-        key_cols = [batch.column(name).to_pylist() for name in row_id_fields]
-        for idx, text_val in enumerate(text_col):
-            if not _is_nonempty_text_value(text_val, mode):
-                continue
-            rows_seen += 1
-            if completed_keys:
-                key = tuple(col[idx] for col in key_cols)
-                if key in completed_keys:
-                    rows_skipped += 1
+        mask = _nonempty_row_mask(batch.column(text_field), mode)
+        filtered = batch.filter(mask)
+        if filtered.num_rows == 0:
+            continue
+        rows_seen += filtered.num_rows
+        key_cols = [filtered.column(name).to_pylist() for name in row_id_fields]
+        for key in zip(*key_cols):
+            if key in completed_keys:
+                rows_skipped += 1
 
     unseen = rows_seen - rows_skipped
     return rows_seen, rows_skipped, unseen
@@ -303,14 +335,20 @@ def _iter_unseen_nonempty_rows(
 ) -> Iterator[dict[str, Any]]:
     pf = pq.ParquetFile(str(input_path))
     for batch in pf.iter_batches():
-        for row in batch.to_pylist():
-            if not _is_nonempty_text_value(row.get(text_field), mode):
+        mask = _nonempty_row_mask(batch.column(text_field), mode)
+        filtered = batch.filter(mask)
+        if filtered.num_rows == 0:
+            continue
+        if completed_keys:
+            key_cols = [filtered.column(k).to_pylist() for k in row_id_fields]
+            keep_mask = pa.array(
+                [key not in completed_keys for key in zip(*key_cols)],
+                type=pa.bool_(),
+            )
+            filtered = filtered.filter(keep_mask)
+            if filtered.num_rows == 0:
                 continue
-            if completed_keys:
-                key = tuple(row[k] for k in row_id_fields)
-                if key in completed_keys:
-                    continue
-            yield row
+        yield from filtered.to_pylist()
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -469,6 +507,12 @@ def execute_parquet_pipeline(
     profile = get_profile(cfg.profile)
     engine_spec = cfg.engine if cfg.engine is not None else profile.engine
     budget = _resolve_budget(cfg, profile.budget)
+    wire_manifest = read_model_wire_manifest(
+        cfg.model_path_or_repo,
+        default_wire_codec=profile.wire_codec,
+    )
+    effective_wire_codec = wire_manifest.wire_codec
+    effective_prompt_template = wire_manifest.prompt_template
 
     resolved_encoder = token_encoder
     needs_token_encoder = cfg.backend in ("offline", "offline-async", "completions")
@@ -483,6 +527,7 @@ def execute_parquet_pipeline(
             cfg.model_path_or_repo or profile.model_repo,
             prefill_mode=prefill_mode,
             tokenizer_mode=tok_mode,
+            prompt_template=effective_prompt_template,
         )
     if needs_token_encoder and resolved_encoder is None:
         raise ValueError(
@@ -512,6 +557,7 @@ def execute_parquet_pipeline(
         stop_token_ids=profile.stop_token_ids,
         enable_dedup=cfg.enable_dedup,
         cache=cache,
+        prompt_template=effective_prompt_template,
     )
 
     if backend_override is not None:
@@ -533,7 +579,7 @@ def execute_parquet_pipeline(
         )
         backend = open_backend(conn_spec, profile=profile, token_encoder=resolved_encoder)
 
-    prefetch_q: queue.Queue[Any] = queue.Queue(maxsize=1)
+    prefetch_q: queue.Queue[Any] = queue.Queue(maxsize=max(2, cfg.max_in_flight_windows))
     stop_prefetch = threading.Event()
     in_flight_lock = threading.Lock()
     in_flight_planned: dict[int, PlannedWindow] = {}
@@ -604,6 +650,7 @@ def execute_parquet_pipeline(
     next_log_threshold = max(1, cfg.log_every)
 
     backend.open()
+    t_infer_start = time.perf_counter()
     prefetch_thread = threading.Thread(
         target=_prefetch_worker,
         name="parquet-window-prefetch",
@@ -612,6 +659,7 @@ def execute_parquet_pipeline(
     prefetch_thread.start()
 
     stream: Iterator[Any] | None = None
+    inference_wall_seconds = 0.0
     try:
         stream = backend.generate_windows(_batch_stream())
         for completed in stream:
@@ -623,6 +671,7 @@ def execute_parquet_pipeline(
                 completed.generations,
                 strip_inkling_envelope=profile.uses_inkling_envelope,
                 cache=cache,
+                wire_codec=effective_wire_codec,
             )
             sink.commit_window(planned.window_seq, out_rows)
 
@@ -659,6 +708,7 @@ def execute_parquet_pipeline(
                 while next_log_threshold <= rows_written:
                     next_log_threshold += max(1, cfg.log_every)
 
+        inference_wall_seconds = time.perf_counter() - t_infer_start
         engine_metrics = backend.metrics_snapshot()
     finally:
         stop_prefetch.set()
@@ -668,11 +718,12 @@ def execute_parquet_pipeline(
                 close_fn()
             except Exception:
                 logger.warning("Error closing backend window stream", exc_info=True)
-        # Drain one slot if producer is blocked waiting to exit.
-        try:
-            prefetch_q.get_nowait()
-        except queue.Empty:
-            pass
+        # Drain queue slots so producer exits immediately instead of blocking on put().
+        while True:
+            try:
+                prefetch_q.get_nowait()
+            except queue.Empty:
+                break
         prefetch_thread.join(timeout=10.0)
         backend.close()
 
@@ -700,6 +751,7 @@ def execute_parquet_pipeline(
         prompt_tokens_per_sec=total_prompt_tokens / safe_wall,
         completion_tokens_per_sec=total_completion_tokens / safe_wall,
         engine_metrics=engine_metrics,
+        inference_wall_seconds=inference_wall_seconds,
     )
 
     if cfg.metrics_json_path:
