@@ -1,6 +1,12 @@
 # funding-entity-extractor
 
-High-throughput vLLM extraction package for structured funder and award metadata using Inkling 2 Mini (`cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-variant`). Both CLI entry points, `inkling-extract` and `funding-extract`, target the `inkling-2-mini` profile with offline in-process vLLM, DSpark multi-token prediction, automatic prefix caching, and direct token-ID prefill.
+High-throughput vLLM extraction package for structured funder and award metadata using Inkling 2 Mini across three 24-language checkpoints:
+
+- [`cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-variant`](https://huggingface.co/cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-variant). Stock `2`-pass `k=8` compact-JSON checkpoint running at `164.7` raw and `210.5` dedup statements/s on 1x H200 with SM90 W8A8 FP8.
+- [`cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-ct1`](https://huggingface.co/cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-ct1). Adapted `2`-pass `k=4` `ct1` compact-tuple checkpoint running at `474.0` raw and `504.6` dedup statements/s on 1x H200 while keeping `2`-pass recurrent refinement and passing every clean-split Funder F1 bootstrap interval.
+- [`cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-fast`](https://huggingface.co/cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-fast). Adapted `1`-pass `k=4` `ct1` compact-tuple checkpoint running at `858.3` raw and `913.7` dedup statements/s on 1x H200 at `$1.52 / 1M` statements.
+
+Both CLI entry points, `inkling-extract` and `funding-extract`, target the `inkling-2-mini` profile with offline in-process vLLM, DSpark multi-token prediction, Hopper SM90 W8A8 FP8 execution, automatic `wire_codec.json` detection, automatic prefix caching, and direct token-ID prefill.
 
 > **Deprecation notice.** Pre-Inkling Llama 3.1 8B Instruct + LoRA inference is deprecated on this branch and remains available on the `llama-3.1-8b-funding-entity-extraction` branch.
 
@@ -20,7 +26,7 @@ Inkling 2 Mini requires the pinned vLLM container image `vllm/vllm-openai@sha256
 
 ## Inkling 2 Mini CLI
 
-`inkling-extract` and `funding-extract` both default to the `inkling-2-mini` profile and `--backend offline` using in-process `vllm.LLM`. The default profile enables DSpark multi-token prediction with `num_speculative_tokens=7` and `draft_sample_method="greedy"`, automatic prefix caching, and direct token-ID prefill `(200010, 200001, 200004)`. Default limits are `max_model_len=24576`, `max_num_seqs=192`, `max_num_batched_tokens=16384`, and `max_input_chars=0` for unlimited statement length. You can also select `offline-async`, `completions`, or `chat` with `--backend`.
+`inkling-extract` and `funding-extract` both default to the `inkling-2-mini` profile and `--backend offline` using in-process `vllm.LLM`. The default profile enables DSpark multi-token prediction with `num_speculative_tokens=7` and `draft_sample_method="greedy"`, Hopper SM90 W8A8 FP8 runtime patches for dense linears, Humming MoE experts, and the LM head, V2 breakable `FULL_AND_PIECEWISE` CUDA graphs up to `1024` decode requests and `16384` prefill tokens, Rust batch detokenization, automatic prefix caching, and direct token-ID prefill. Default limits are `max_model_len=24576`, `max_num_seqs=1024`, `max_num_batched_tokens=16384`, `gpu_memory_utilization=0.92`, and `max_input_chars=0` for unlimited statement length. Checkpoints carrying a `wire_codec.json` file with `wire_codec="ct1"` switch automatically to compact-tuple wire decoding and 64-token block-aligned CT1 prompt encoding while emitting the exact same JSON schema and PyArrow columns. You can also select `offline-async`, `completions`, or `chat` with `--backend`.
 
 Run offline shard extraction:
 
@@ -32,7 +38,7 @@ inkling-extract run \
   --metrics-json shard-00000.metrics.json
 ```
 
-Pass `--no-dspark-mtp` to disable DSpark speculative decoding and raise concurrency for non-MTP runs:
+Pass `--no-dspark-mtp` to disable DSpark speculative decoding and raise concurrency for non-MTP runs, or `--no-sm90-patches` to run unpatched stock vLLM BF16/W8A16 kernels:
 
 ```bash
 inkling-extract run \
@@ -76,21 +82,26 @@ Benchmarks ran on Hugging Face Jobs using 1,000 production statements from `come
 | Inkling offline (`--no-dspark-mtp`, `enable_prefix_caching`, `direct_text`, `b512`) | H200 | 66.92 | 80.05 | 6,211 | $17.35 |
 | Inkling online (`ManagedVllmServer` + `completions`, DSpark `k=7`, `b192`) | H200 | 85.62 | 85.62 | 7,916 | $16.22 |
 | Llama 3.1 8B Instruct + LoRA (legacy branch `llama-3.1-8b-funding-entity-extraction`, online `chat`, `b256`) | H200 | 86.29 | 86.29 | 8,190 | $16.09 |
-| **Inkling default (`inkling-extract`, offline DSpark `k=7`, `enable_prefix_caching`, `direct_text`, `b192`)** | **H200** | **104.29** | **130.66** | **9,676** | **$10.63** |
+| Inkling default pre-SM90 (`inkling-extract --no-sm90-patches`, offline DSpark `k=7`, `b192`, `prod_1000`) | H200 | 104.29 | 130.66 | 9,676 | $10.63 |
+| Inkling SM90 W8A8 FP8 on stock `2p/k8` JSON `...-variant` (`prod_1000`, Job `6b1cd00683f78225c49fecfe`, `b512`) | H200 | 164.72 | 210.54 | 15,235 | $6.60 |
+| Inkling SM90 W8A8 FP8 + `2p/k4` CT1 `...-ct1` (`prod_1000`, Job `6b1cd00883f78225c49fed06`, `b512`, `460.10` cold dedup) | H200 | 420.52 | 623.22 | 13,894 | $2.23 |
+| **Inkling SM90 W8A8 FP8 + `2p/k4` CT1 `...-ct1` (full 10,000-row `shard-00000.parquet`, `11,558` stmts in `22.90 s` inference / `78.99 s` total wall, Job `6b1cd00883f78225c49fed06`, `b512`)** | **H200** | **474.02** | **504.63** | **16,555** | **$2.75** |
+| Inkling SM90 W8A8 FP8 + `1p/k4` CT1 `...-fast` (`prod_1000`, Job `6b1cd00683f78225c49fecfe`, `b1024`, `777.96` cold dedup) | H200 | 501.69 | 986.58 | 23,015 | $1.41 |
+| **Inkling SM90 W8A8 FP8 + `1p/k4` CT1 `...-fast` (full 10,000-row `shard-00000.parquet`, `11,558` stmts in `12.65 s` inference / `75.8 s` total wall, `99.95%` parse ok, Job `6b1cd00683f78225c49fecfe`, `b1024`)** | **H200** | **858.28** | **913.70** | **29,228** | **$1.52** |
 
-Full 7,698-row 9-split benchmark results on 1x H200 against unquantized BF16 `tinker_v5` and unoptimized UE8M0 MXFP8 `--enforce-eager` (`b24`).
+Full 7,698-row 9-split benchmark results on 1x H200 scored by unmodified `evaluate.py` against unquantized BF16 `tinker_v5` across stock `2p/k8` `...-variant`, `2p/k4` CT1 `...-ct1`, and `1p/k4` CT1 `...-fast`.
 
-| Metric | BF16 `tinker_v5` | MXFP8 eager `b24` | `inkling-extract` (DSpark `k=7`, `b192`) | `inkling-extract` (`--no-dspark-mtp`, `b512`) |
-| --- | ---: | ---: | ---: | ---: |
-| `frozen5` macro Funder F1 (5,305 rows) | 91.13% | n/a | 91.02% | 90.96% |
-| `frozen5` macro Award ID F1 (5,305 rows) | 88.73% | n/a | 88.63% | 88.57% |
-| `topup3` macro Funder F1 (1,923 rows, 24 langs) | 91.96% | 91.71% | 92.04% | 92.09% |
-| `topup3` macro Award ID F1 (1,923 rows, 24 langs) | 87.95% | 87.32% | 87.09% | 87.61% |
-| `award_ownership` exact owner-set rate (470 papers) | 51.06% | n/a | 50.64% | 50.64% |
-| `award_ownership` link F1 (470 papers) | 66.30% | n/a | 65.39% | 65.24% |
-| Schema-valid JSON array rate (7,698 rows) | 99.97% | 99.90% | 99.96% | 99.96% |
-| Significant 5,000-sample bootstrap 95% CI drops | baseline | baseline | 0 / 18 | 0 / 18 |
-| 7,698-row inference wall time on 1x H200 | n/a | >2,100 s | 140.2 s | 218.7 s |
+| Metric | BF16 `tinker_v5` | Stock `2p/k8` pre-SM90 (`b192`) | Stock `2p/k8` SM90 FP8 (`b512`) | `...-ct1` (`2p/k4` CT1, `b512`) | `...-fast` (`1p/k4` CT1, `b1024`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `frozen5` macro Funder F1 (5,305 rows) | 91.13% | 91.02% | 90.93% | 90.03% | 88.68% |
+| `frozen5` macro Award ID F1 (5,305 rows) | 88.73% | 88.63% | 88.59% | 85.11% | 83.38% |
+| `topup3` macro Funder F1 (1,923 rows, 24 langs) | 91.96% | 92.04% | 91.61% | 90.69% | 89.02% |
+| `topup3` macro Award ID F1 (1,923 rows, 24 langs) | 87.95% | 87.09% | 87.52% | 86.22% | 84.38% |
+| `award_ownership` exact owner-set rate (470 papers) | 51.06% | 50.64% | 51.06% | 48.51% | 49.36% |
+| `award_ownership` link F1 (470 papers) | 66.30% | 65.39% | 65.58% | 63.43% | 64.91% |
+| Schema-valid JSON array rate (7,698 rows) | 99.97% | 99.96% | 99.97% | 99.87% | 99.91% |
+| Significant 5,000-sample bootstrap 95% CI drops | baseline | 0 / 18 | 1 / 18 | 9 / 18 | 12 / 18 |
+| 7,698-row inference wall time on 1x H200 | n/a | 140.2 s | 84.5 s | 37.7 s | 22.6 s |
 
 ## Crash-safe Parquet sink and output schema
 
@@ -153,7 +164,7 @@ The container-native production shard extraction and 9-split benchmark evaluatio
 Run an Inkling 2 Mini shard job on Hugging Face Jobs using the pinned vLLM image:
 
 ```bash
-hf jobs run --flavor h200x1 --timeout 45m --secrets HF_TOKEN \
+hf jobs run --namespace cometadata --flavor h200 --timeout 45m --secrets HF_TOKEN \
   -v ./stage:/code \
   -v hf://datasets/cometadata/arxiv-funding-statement-extractions:/datasets/arxiv_stmts \
   -v hf://models/cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-variant:/models/inkling \

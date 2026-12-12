@@ -8,14 +8,14 @@ This directory holds `inkling_hf_job.py`, the container-native Hugging Face Jobs
 
 `inkling_hf_job.py` targets the pinned container image `vllm/vllm-openai@sha256:3f80650e404965216b36042caca709598d4163342366d86c4247a06541eca81d`, which ships the custom `vllm==0.34.1rc1.dev353+g94e09ea83` build with `Inkling2LoopForConditionalGeneration`. Never install `vllm` from PyPI inside this container. If `funding_entity_extractor` is not installed in site-packages, the script prepends `/code/vllm-funding-entity-extraction/src` or the repository-relative `vllm-funding-entity-extraction/src` directory to `sys.path`.
 
-By default, `--model` resolves to `/models/inkling` when `/models/inkling/config.json` exists and falls back to `cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-variant`. Both subcommands default to `--backend offline`, `--dspark-mtp` with `num_speculative_tokens=7` and `draft_sample_method="greedy"`, `--enable-prefix-caching`, `--max-num-seqs 192`, and `--max-num-batched-tokens 16384`.
+By default, `--model` resolves to `/models/inkling` when `/models/inkling/config.json` exists and falls back to `cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-variant`. Both subcommands default to `--backend offline`, `--dspark-mtp` with `num_speculative_tokens=7` and `draft_sample_method="greedy"`, Hopper SM90 W8A8 FP8 runtime patches, V2 `FULL_AND_PIECEWISE` CUDA graphs up to `1024` decode requests and `16384` prefill tokens, `--enable-prefix-caching`, `--max-num-seqs 1024`, and `--max-num-batched-tokens 16384`.
 
 ### Production shard extraction
 
 Stage `inkling_hf_job.py` and `vllm-funding-entity-extraction/src` into a local directory mounted at `/code`, then run `shard` against a mounted Parquet file via `--input-path` or a Hub file via `--dataset` and `--input-file`:
 
 ```bash
-hf jobs run --flavor h200x1 --timeout 45m --secrets HF_TOKEN \
+hf jobs run --namespace cometadata --flavor h200 --timeout 45m --secrets HF_TOKEN \
   -v ./stage:/code \
   -v hf://datasets/cometadata/arxiv-funding-statement-extractions:/datasets/arxiv_stmts \
   -v hf://models/cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-variant:/models/inkling \
@@ -41,7 +41,7 @@ Each run writes `predictions.parquet`, `metrics.json`, and `run_config.json` und
 Run all nine held-out splits, score them with unmodified `evaluate.py`, and check zero-degradation quality gates:
 
 ```bash
-hf jobs run --flavor h200x1 --timeout 45m --secrets HF_TOKEN \
+hf jobs run --namespace cometadata --flavor h200 --timeout 45m --secrets HF_TOKEN \
   -v ./stage:/code \
   -v hf://models/cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-variant:/models/inkling \
   vllm/vllm-openai@sha256:3f80650e404965216b36042caca709598d4163342366d86c4247a06541eca81d \
@@ -73,3 +73,9 @@ Measured on Hugging Face Jobs (`h200x1` at $5.00/hr and `rtx-pro-6000x1` at $2.7
 | 1,000-row ArXiv shard | `inkling_hf_job.py shard --backend completions --spawn-server` | H200 | 85.62 stmts/s (1,196 stmts in 14.0 s) | 7,916 | 136.6 GB | Online DSpark `k=7` verified |
 | 800-row ArXiv shard | `inkling_hf_job.py shard --verify-crash-resume` | H200 | 400 committed + 400 resumed | n/a | 134.3 GB | 800 unique keys, 0 duplicates |
 | 7,698-row 9-split v5 eval | `inkling_hf_job.py eval` (offline DSpark `k=7`, `b192`) | H200 | 54.89 stmts/s (140.2 s inference) | 7,602 | 142.0 GB | 0 / 18 bootstrap CI drops, 99.96% valid JSON |
+| 7,698-row 9-split v5 eval | `inkling_hf_job.py eval` (stock `2p/k8` `...-variant`, SM90 W8A8 FP8, `b512`, Job `6b1cd53f83f78225c49ffbcd`) | H200 | 91.15 stmts/s (84.5 s inference) | 10,700 | 141.2 GB | 1 / 18 CI drop (`bare/arxiv_test` `-0.0034`), 99.97% valid JSON |
+| 10,000-row ArXiv `shard-00000` | `inkling_hf_job.py shard` (`2p/k4` `...-ct1`, SM90 W8A8 FP8, `b512`, Job `6b1cd00883f78225c49fed06`) | H200 | 474.02 unique raw / 504.63 dedup stmts/s (11,558 stmts in 22.90 s inference / 78.99 s total) | 16,555 | 135.2 GB | 99.94% parse ok (11,551 / 11,558), exact 6-col schema match |
+| 7,698-row 9-split v5 eval | `inkling_hf_job.py eval` (`2p/k4` `...-ct1`, SM90 W8A8 FP8, `b512`, Job `6b1cd00883f78225c49fed06`) | H200 | 204.29 stmts/s (37.68 s inference) | 12,944 | 139.8 GB | 99.87% valid JSON, 9 / 18 CI drops (passes all clean bare & context Funder CIs), 3.72x faster eval |
+| 10,000-row ArXiv `shard-00000` | `inkling_hf_job.py shard` (`1p/k4` `...-fast`, SM90 W8A8 FP8, `b1024`, Job `6b1cd00683f78225c49fecfe`) | H200 | 858.28 unique raw / 913.70 dedup stmts/s (11,558 stmts in 12.65 s inference / 75.8 s total) | 29,228 | 138.9 GB | 99.95% parse ok (11,552 / 11,558), exact 6-col schema match |
+| 800-row ArXiv shard | `inkling_hf_job.py shard --verify-crash-resume` (`1p/k4` `...-fast`, Job `6b1cd00683f78225c49fecfe`) | H200 | 619.2 stmts/s (400 committed + 400 resumed) | 19,040 | 138.6 GB | 800 unique keys, 0 duplicates, 0.41% parse error rate |
+| 7,698-row 9-split v5 eval | `inkling_hf_job.py eval` (`1p/k4` `...-fast`, SM90 W8A8 FP8, `b1024`, Job `6b1cd00683f78225c49fecfe`) | H200 | 341.10 stmts/s (22.57 s inference) | 21,015 | 141.2 GB | 99.91% valid JSON (7,691 / 7,698), 12 / 18 CI drops vs `2p/k8` `tinker_v5` (exit 4), 6.21x faster eval |
