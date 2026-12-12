@@ -1,7 +1,14 @@
 import pytest
 
-from funding_entity_extractor.cli import build_parser, inkling_main, main
+import funding_entity_extractor.cli as cli_mod
+from funding_entity_extractor.cli import build_parser, main
 from funding_entity_extractor.profiles import INKLING_MODEL_REPO, LEGACY_LLAMA_BRANCH
+
+
+def test_parser_prog_and_single_entrypoint():
+    p = build_parser()
+    assert p.prog == "funding-entity-parse"
+    assert not hasattr(cli_mod, "inkling_main")
 
 
 def test_parser_serve_defaults():
@@ -76,8 +83,8 @@ def test_serve_dispatch_calls_run_serve(monkeypatch):
     assert called["cfg"].port == 8765
 
 
-def test_inkling_parser_defaults_and_serve_dispatch(monkeypatch):
-    p = build_parser(default_profile="inkling-2-mini", prog="inkling-extract")
+def test_parser_defaults_and_serve_dispatch(monkeypatch):
+    p = build_parser(default_profile="inkling-2-mini", prog="funding-entity-parse")
     s_args = p.parse_args(["serve"])
     assert s_args.profile == "inkling-2-mini"
     assert s_args.base_model == INKLING_MODEL_REPO
@@ -107,7 +114,7 @@ def test_inkling_parser_defaults_and_serve_dispatch(monkeypatch):
         return 0
 
     monkeypatch.setattr("funding_entity_extractor.cli.run_serve", _fake_serve)
-    rc = inkling_main([
+    rc = main([
         "serve",
         "--no-dspark-mtp",
         "--no-enable-prefix-caching",
@@ -120,7 +127,7 @@ def test_inkling_parser_defaults_and_serve_dispatch(monkeypatch):
     assert called["cfg"].speculative_config is None
 
 
-def test_funding_extract_defaults_and_eval_subcommand(monkeypatch, tmp_path):
+def test_funding_entity_parse_defaults_and_eval_subcommand(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
     captured = {}
@@ -155,7 +162,7 @@ def test_funding_extract_defaults_and_eval_subcommand(monkeypatch, tmp_path):
         return SimpleNamespace(exit_code=4)
 
     monkeypatch.setattr("funding_entity_extractor.cli.run_eval_suite", _fake_eval)
-    rc_eval = inkling_main([
+    rc_eval = main([
         "eval",
         "--splits-dir", str(tmp_path / "splits"),
         "--eval-dir", str(tmp_path / "eval_out"),
@@ -176,7 +183,7 @@ def test_funding_extract_defaults_and_eval_subcommand(monkeypatch, tmp_path):
 
 def test_cli_llama_profile_exits_with_deprecation_message(capsys):
     with pytest.raises(SystemExit) as exc_run:
-        inkling_main([
+        main([
             "run",
             "--profile", "llama-3.1-8b-lora",
             "--input", "in.parquet",

@@ -27,8 +27,7 @@ dev = [
 ]
 
 [project.scripts]
-funding-extract = "funding_entity_extractor.cli:main"
-inkling-extract = "funding_entity_extractor.cli:inkling_main"
+funding-entity-parse = "funding_entity_extractor.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/funding_entity_extractor"]

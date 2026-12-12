@@ -1,4 +1,4 @@
-"""Integration test that runs inkling-extract serve and executes one extraction.
+"""Integration test that runs funding-entity-parse serve and executes one extraction.
 
 Skipped unless RUN_INTEGRATION=1 in env. Designed for manual or nightly GPU runs,
 not for CI.
@@ -34,7 +34,7 @@ async def test_serve_then_run_real(tmp_path: Path):
 
     port = _free_port()
     server = subprocess.Popen(
-        ["inkling-extract", "serve", "--port", str(port), "--max-model-len", "8192"],
+        ["funding-entity-parse", "serve", "--port", str(port), "--max-model-len", "8192"],
         stdout=(tmp_path / "serve.log").open("w"),
         stderr=subprocess.STDOUT,
         start_new_session=True,

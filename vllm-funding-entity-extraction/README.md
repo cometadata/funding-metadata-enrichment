@@ -6,7 +6,7 @@ High-throughput vLLM extraction package for structured funder and award metadata
 - [`cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-ct1`](https://huggingface.co/cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-ct1). Adapted `2`-pass `k=4` `ct1` compact-tuple checkpoint running at `474.0` raw and `504.6` dedup statements/s on 1x H200 while keeping `2`-pass recurrent refinement and passing every clean-split Funder F1 bootstrap interval.
 - [`cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-fast`](https://huggingface.co/cometadata/funding-extraction-inkling-2-mini-grpo-mixed-reward-multiformat-multilingual-fast). Adapted `1`-pass `k=4` `ct1` compact-tuple checkpoint running at `858.3` raw and `913.7` dedup statements/s on 1x H200 at `$1.52 / 1M` statements.
 
-Both CLI entry points, `inkling-extract` and `funding-extract`, target the `inkling-2-mini` profile with offline in-process vLLM, DSpark multi-token prediction, Hopper SM90 W8A8 FP8 execution, automatic `wire_codec.json` detection, automatic prefix caching, and direct token-ID prefill.
+The `funding-entity-parse` CLI targets the `inkling-2-mini` profile with offline in-process vLLM, DSpark multi-token prediction, Hopper SM90 W8A8 FP8 execution, automatic `wire_codec.json` detection, automatic prefix caching, and direct token-ID prefill.
 
 > **Deprecation notice.** Pre-Inkling Llama 3.1 8B Instruct + LoRA inference is deprecated on this branch and remains available on the `llama-3.1-8b-funding-entity-extraction` branch.
 
@@ -24,14 +24,14 @@ uv pip install -e ".[dev]"
 
 Inkling 2 Mini requires the pinned vLLM container image `vllm/vllm-openai@sha256:3f80650e404965216b36042caca709598d4163342366d86c4247a06541eca81d`, which bundles a custom `vllm` build registering `Inkling2LoopForConditionalGeneration`. Do not install `vllm` from PyPI inside that container because PyPI wheels lack `Inkling2LoopForConditionalGeneration` and overwrite the pinned build. Install this package with `uv pip install --no-deps -e .` or add `src` to `PYTHONPATH`.
 
-## Inkling 2 Mini CLI
+## CLI
 
-`inkling-extract` and `funding-extract` both default to the `inkling-2-mini` profile and `--backend offline` using in-process `vllm.LLM`. The default profile enables DSpark multi-token prediction with `num_speculative_tokens=7` and `draft_sample_method="greedy"`, Hopper SM90 W8A8 FP8 runtime patches for dense linears, Humming MoE experts, and the LM head, V2 breakable `FULL_AND_PIECEWISE` CUDA graphs up to `1024` decode requests and `16384` prefill tokens, Rust batch detokenization, automatic prefix caching, and direct token-ID prefill. Default limits are `max_model_len=24576`, `max_num_seqs=1024`, `max_num_batched_tokens=16384`, `gpu_memory_utilization=0.92`, and `max_input_chars=0` for unlimited statement length. Checkpoints carrying a `wire_codec.json` file with `wire_codec="ct1"` switch automatically to compact-tuple wire decoding and 64-token block-aligned CT1 prompt encoding while emitting the exact same JSON schema and PyArrow columns. You can also select `offline-async`, `completions`, or `chat` with `--backend`.
+`funding-entity-parse` defaults to the `inkling-2-mini` profile and `--backend offline` using in-process `vllm.LLM`. The default profile enables DSpark multi-token prediction with `num_speculative_tokens=7` and `draft_sample_method="greedy"`, Hopper SM90 W8A8 FP8 runtime patches for dense linears, Humming MoE experts, and the LM head, V2 breakable `FULL_AND_PIECEWISE` CUDA graphs up to `1024` decode requests and `16384` prefill tokens, Rust batch detokenization, automatic prefix caching, and direct token-ID prefill. Default limits are `max_model_len=24576`, `max_num_seqs=1024`, `max_num_batched_tokens=16384`, `gpu_memory_utilization=0.92`, and `max_input_chars=0` for unlimited statement length. Checkpoints carrying a `wire_codec.json` file with `wire_codec="ct1"` switch automatically to compact-tuple wire decoding and 64-token block-aligned CT1 prompt encoding while emitting the exact same JSON schema and PyArrow columns. You can also select `offline-async`, `completions`, or `chat` with `--backend`.
 
-Run offline shard extraction:
+Run offline shard parsing:
 
 ```bash
-inkling-extract run \
+funding-entity-parse run \
   --input /datasets/arxiv_stmts/data/shard-00000.parquet \
   --output shard-00000.extracted.parquet \
   --model /models/inkling \
@@ -41,7 +41,7 @@ inkling-extract run \
 Pass `--no-dspark-mtp` to disable DSpark speculative decoding and raise concurrency for non-MTP runs, or `--no-sm90-patches` to run unpatched stock vLLM BF16/W8A16 kernels:
 
 ```bash
-inkling-extract run \
+funding-entity-parse run \
   --input shard.parquet \
   --output shard.extracted.parquet \
   --no-dspark-mtp \
@@ -51,7 +51,7 @@ inkling-extract run \
 Start an OpenAI-compatible server for online `completions` or `chat` clients, or forward extra `vllm serve` flags after `--`:
 
 ```bash
-inkling-extract serve \
+funding-entity-parse serve \
   --model /models/inkling \
   --port 8000
 ```
@@ -59,7 +59,7 @@ inkling-extract serve \
 Run the 9-split benchmark evaluation and verify zero-degradation quality gates:
 
 ```bash
-inkling-extract eval \
+funding-entity-parse eval \
   --model /models/inkling \
   --splits-dir /tmp/eval_bundle/splits \
   --eval-dir /tmp/inkling_eval \
@@ -68,7 +68,7 @@ inkling-extract eval \
   --report-json /tmp/inkling_eval/report.json
 ```
 
-`inkling-extract eval` exits `0` when all gates pass and `4` on any metric or paired bootstrap CI regression.
+`funding-entity-parse eval` exits `0` when all gates pass and `4` on any metric or paired bootstrap CI regression.
 
 ## Verified GPU throughput and quality
 
@@ -82,7 +82,7 @@ Benchmarks ran on Hugging Face Jobs using 1,000 production statements from `come
 | Inkling offline (`--no-dspark-mtp`, `enable_prefix_caching`, `direct_text`, `b512`) | H200 | 66.92 | 80.05 | 6,211 | $17.35 |
 | Inkling online (`ManagedVllmServer` + `completions`, DSpark `k=7`, `b192`) | H200 | 85.62 | 85.62 | 7,916 | $16.22 |
 | Llama 3.1 8B Instruct + LoRA (legacy branch `llama-3.1-8b-funding-entity-extraction`, online `chat`, `b256`) | H200 | 86.29 | 86.29 | 8,190 | $16.09 |
-| Inkling default pre-SM90 (`inkling-extract --no-sm90-patches`, offline DSpark `k=7`, `b192`, `prod_1000`) | H200 | 104.29 | 130.66 | 9,676 | $10.63 |
+| Inkling default pre-SM90 (`funding-entity-parse --no-sm90-patches`, offline DSpark `k=7`, `b192`, `prod_1000`) | H200 | 104.29 | 130.66 | 9,676 | $10.63 |
 | Inkling SM90 W8A8 FP8 on stock `2p/k8` JSON `...-variant` (`prod_1000`, Job `6b1cd00683f78225c49fecfe`, `b512`) | H200 | 164.72 | 210.54 | 15,235 | $6.60 |
 | Inkling SM90 W8A8 FP8 + `2p/k4` CT1 `...-ct1` (`prod_1000`, Job `6b1cd00883f78225c49fed06`, `b512`, `460.10` cold dedup) | H200 | 420.52 | 623.22 | 13,894 | $2.23 |
 | **Inkling SM90 W8A8 FP8 + `2p/k4` CT1 `...-ct1` (full 10,000-row `shard-00000.parquet`, `11,558` stmts in `22.90 s` inference / `78.99 s` total wall, Job `6b1cd00883f78225c49fed06`, `b512`)** | **H200** | **474.02** | **504.63** | **16,555** | **$2.75** |

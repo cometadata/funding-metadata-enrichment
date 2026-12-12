@@ -1,4 +1,4 @@
-"""CLI entry points `inkling-extract` and `funding-extract` bound to Inkling 2 Mini."""
+"""CLI entry point `funding-entity-parse` for vLLM funding entity parsing."""
 
 from __future__ import annotations
 
@@ -111,7 +111,7 @@ def _add_shared_engine_flags(
 def build_parser(
     *,
     default_profile: str = DEFAULT_PROFILE,
-    prog: str = "funding-extract",
+    prog: str = "funding-entity-parse",
 ) -> argparse.ArgumentParser:
     """Build argument parser with serve, run, and eval subcommands bound to default_profile."""
     prof = get_profile(default_profile)
@@ -123,7 +123,7 @@ def build_parser(
 
     p = argparse.ArgumentParser(
         prog=prog,
-        description="High-throughput Inkling 2 Mini vLLM extraction utility for funding statements.",
+        description="High-throughput vLLM funding entity parser for funding statements.",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -445,13 +445,8 @@ def _dispatch(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Entry point for `funding-extract` bound to Inkling 2 Mini defaults."""
-    return _dispatch(argv, default_profile=DEFAULT_PROFILE, prog="funding-extract")
-
-
-def inkling_main(argv: list[str] | None = None) -> int:
-    """Entry point for `inkling-extract` bound to Inkling 2 Mini defaults."""
-    return _dispatch(argv, default_profile=DEFAULT_PROFILE, prog="inkling-extract")
+    """Entry point for `funding-entity-parse`."""
+    return _dispatch(argv, default_profile=DEFAULT_PROFILE, prog="funding-entity-parse")
 
 
 if __name__ == "__main__":
