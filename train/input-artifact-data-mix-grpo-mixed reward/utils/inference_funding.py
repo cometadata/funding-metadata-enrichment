@@ -111,14 +111,10 @@ def preprocess_statement(text: str) -> str:
     return text.strip()
 
 
-def extract_funders_from_text(text: str) -> List[Funder]:
-    """Parse model output text into a list of Funder objects.
-
-    Handles: raw JSON list, {"funders": [...]}, markdown code blocks,
-    single funder dict. Returns [] on any parse failure.
-    """
+def extract_funders_with_status(text: str) -> tuple[List[Funder], bool]:
+    """Parse model output text into ``(funders, json_ok)``."""
     if not text or not text.strip():
-        return []
+        return [], False
 
     m = _CODE_BLOCK_RE.search(text)
     candidate = m.group(1).strip() if m else text.strip()
@@ -126,11 +122,31 @@ def extract_funders_from_text(text: str) -> List[Funder]:
     try:
         parsed = json.loads(candidate)
     except json.JSONDecodeError:
-        return []
+        return [], False
 
-    if isinstance(parsed, dict) and "funders" in parsed:
-        return _ensure_funder_list(parsed["funders"])
-    return _ensure_funder_list(parsed)
+    if isinstance(parsed, dict):
+        if "funders" in parsed and isinstance(parsed["funders"], list):
+            if any(not isinstance(item, dict) for item in parsed["funders"]):
+                return [], False
+            return _ensure_funder_list(parsed["funders"]), True
+        if "funder_name" in parsed or "awards" in parsed or "award_ids" in parsed:
+            return _ensure_funder_list(parsed), True
+        return [], False
+    if isinstance(parsed, list):
+        if any(not isinstance(item, dict) for item in parsed):
+            return [], False
+        return _ensure_funder_list(parsed), True
+    return [], False
+
+
+def extract_funders_from_text(text: str) -> List[Funder]:
+    """Parse model output text into a list of Funder objects.
+
+    Handles: raw JSON list, {"funders": [...]}, markdown code blocks,
+    single funder dict. Returns [] on any parse failure.
+    """
+    funders, _ = extract_funders_with_status(text)
+    return funders
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s")
 logger = logging.getLogger(__name__)
@@ -233,9 +249,8 @@ async def run_one(
     tokens = list(sampled.tokens)
     message, parse_ok = renderer.parse_response(tokens)
     predicted_text = renderers.get_text_content(message)
-    predicted_funders = [
-        dataclasses.asdict(f) for f in extract_funders_from_text(predicted_text)
-    ]
+    parsed_funders, json_ok = extract_funders_with_status(predicted_text)
+    predicted_funders = [dataclasses.asdict(f) for f in parsed_funders]
 
     # Always emit the original statement so eval can join by funding_statement.
     return {
@@ -246,7 +261,8 @@ async def run_one(
         "predicted_funders": predicted_funders,
         "stop_reason": sampled.stop_reason,
         "n_output_tokens": len(tokens),
-        "parse_ok": bool(parse_ok),
+        "parse_ok": bool(getattr(parse_ok, "is_clean", parse_ok)) and json_ok,
+        "json_ok": json_ok,
     }
 
 

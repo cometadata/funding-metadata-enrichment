@@ -7,6 +7,8 @@ guards byte-identity.
 
 from __future__ import annotations
 
+from .codecs import PromptTemplateKind
+
 SYSTEM_PROMPT = (
     'You are an expert at extracting structured funding metadata from academic papers. '
     'Given a funding statement, extract all funders and their associated awards. '
@@ -17,12 +19,28 @@ SYSTEM_PROMPT = (
     'Return ONLY the JSON array, no other text.'
 )
 
+CT1_SYSTEM_PROMPT = (
+    "You are an expert at extracting structured funding metadata from academic papers. "
+    "Given a funding statement, extract all funders and their associated awards."
+    "Return ONLY the JSON array, no other text."
+)
+
 USER_TEMPLATE = "Extract funding information from the following statement:\n\n{statement}"
 
 
-def build_messages(statement: str) -> list[dict[str, str]]:
+def build_messages(
+    statement: str,
+    *,
+    prompt_template: PromptTemplateKind = "stock_137",
+) -> list[dict[str, str]]:
     """Return the chat-completions `messages` list for a single funding statement."""
+    if prompt_template == "stock_137":
+        system_prompt = SYSTEM_PROMPT
+    elif prompt_template == "ct1_b64":
+        system_prompt = CT1_SYSTEM_PROMPT
+    else:
+        raise ValueError(f"Unsupported prompt_template {prompt_template!r}")
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": USER_TEMPLATE.format(statement=statement)},
     ]

@@ -45,11 +45,33 @@ try:
     _HAS_TINKER = True
 except ImportError:
     _HAS_TINKER = False
-    # Provide base classes so the module can be imported without tinker
+    # Provide base classes so the module and env unit tests run without tinker.
     Env = object  # type: ignore[misc,assignment]
     EnvGroupBuilder = object  # type: ignore[misc,assignment]
     RLDataset = object  # type: ignore[misc,assignment]
     RLDatasetBuilder = object  # type: ignore[misc,assignment]
+
+    @dataclass
+    class StepResult:  # type: ignore[no-redef]
+        reward: float
+        episode_done: bool
+        next_observation: object
+        next_stop_condition: object
+        metrics: dict
+
+    class _FallbackRenderers:
+        @staticmethod
+        def get_text_content(message: dict) -> str:
+            content = message.get("content", "")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                return "".join(
+                    part.get("text", "") for part in content if isinstance(part, dict)
+                )
+            return str(content)
+
+    renderers = _FallbackRenderers()  # type: ignore[assignment]
 
 from rapidfuzz.distance import Levenshtein
 
@@ -60,6 +82,7 @@ from evaluate_predictions import (
     _build_level_metrics,
     _collect_awards,
     _ensure_funder_list,
+    _f_beta,
     _merge_funders,
     award_ids_match,
     normalize_award_id,
@@ -244,6 +267,68 @@ def _evaluate_with_soft_ids(
     return funder_metrics, id_metrics, scheme_metrics, title_metrics
 
 
+def _shared_owner_set_score(
+    gold_funders: List[Funder],
+    pred_funders: List[Funder],
+    funder_threshold: float = 0.8,
+    id_match_mode: str = "normalized",
+) -> float | None:
+    """Completeness score for award IDs shared across >=2 distinct gold funders.
+
+    Returns None when the gold record has no shared award IDs. Otherwise averages
+    ``0.5 * owner_f1 + 0.5 * exact_owner_set`` over each shared gold award ID.
+    """
+    gold_merged = _merge_funders(gold_funders, funder_threshold, similarity)
+    pred_merged = _merge_funders(pred_funders, funder_threshold, similarity)
+
+    gold_id_owners: dict[str, list[str]] = {}
+    for f in gold_merged:
+        if not f.funder_name:
+            continue
+        ids, _, _ = _collect_awards(f)
+        seen_for_funder: set[str] = set()
+        for aid in ids:
+            key = normalize_award_id(aid) if id_match_mode == "normalized" else aid.strip().upper()
+            if key and key not in seen_for_funder:
+                seen_for_funder.add(key)
+                gold_id_owners.setdefault(key, []).append(f.funder_name)
+
+    shared = {k: owners for k, owners in gold_id_owners.items() if len(owners) >= 2}
+    if not shared:
+        return None
+
+    pred_id_owners: dict[str, list[str]] = {}
+    for f in pred_merged:
+        if not f.funder_name:
+            continue
+        ids, _, _ = _collect_awards(f)
+        seen_for_funder = set()
+        for aid in ids:
+            key = normalize_award_id(aid) if id_match_mode == "normalized" else aid.strip().upper()
+            if key and key not in seen_for_funder:
+                seen_for_funder.add(key)
+                pred_id_owners.setdefault(key, []).append(f.funder_name)
+
+    scores: list[float] = []
+    for key, g_owners in shared.items():
+        p_owners = pred_id_owners.get(key, [])
+        matches = optimal_match(g_owners, p_owners, similarity, funder_threshold)
+        m = _build_level_metrics(len(g_owners), len(p_owners), len(matches))
+        exact = float(len(matches) == len(g_owners) == len(p_owners))
+        scores.append(0.5 * m.f1 + 0.5 * exact)
+    return sum(scores) / len(scores)
+
+
+def _score_for_beta(m: LevelMetrics, beta: float) -> float:
+    if m.gold_count == 0 and m.pred_count == 0:
+        return 1.0
+    if beta == 0.5:
+        return m.f0_5
+    if beta == 1.0:
+        return m.f1
+    return _f_beta(m.precision, m.recall, beta)
+
+
 def compute_shaped_reward(
     gold_funders: List[Funder],
     pred_funders: List[Funder],
@@ -253,15 +338,20 @@ def compute_shaped_reward(
     weights: tuple = (0.50, 0.40, 0.0, 0.0),
     flat_id_weight: float = 0.10,
     soft_id_matching: bool = True,
+    beta: float = 0.5,
+    score_scheme: bool = True,
+    score_title: bool = True,
+    owner_set_weight: float = 0.0,
 ):
-    """RL reward with soft award-id matching + flat-id term.
+    """RL reward with soft award-id matching, flat-id shaping, optional fields, and owner-set completeness.
 
-    ``weights`` = (w_funder, w_id_hier, w_scheme, w_title) applied to F0.5
-    per field. ``flat_id_weight`` adds an additive term from the flat
-    (no-funder-gating) award-id F0.5, giving partial credit when the right
-    ID is extracted under the wrong funder. ``soft_id_matching`` enables
-    partial credit for edit-distance-1 near-miss IDs (see
-    ``_soft_award_id_score``). Reward range: [0, sum(weights) + flat_id_weight].
+    ``weights`` = (w_funder, w_id_hier, w_scheme, w_title) applied to F-beta
+    per field (default ``beta=0.5``; pass ``beta=1.0`` for balanced F1).
+    ``score_scheme`` and ``score_title`` allow masking contested optional fields
+    on legacy derivative rows while renormalizing active weights onto the same
+    ``[0, sum(weights) + flat_id_weight]`` range. ``owner_set_weight`` adds a
+    shared-award completeness term when the gold record contains at least one
+    award ID owned by >=2 funders.
     """
     w_funder, w_id, w_scheme, w_title = weights
 
@@ -284,44 +374,82 @@ def compute_shaped_reward(
     flat_id_matched = sum(score for _, _, score in flat_id_matches)
     flat_id_m = _build_level_metrics(len(all_gold_ids), len(all_pred_ids), flat_id_matched)
 
-    def _f0_5_or_empty(m):
-        if m.gold_count == 0 and m.pred_count == 0:
-            return 1.0
-        return m.f0_5
+    funder_f0_5 = _score_for_beta(funder_m, 0.5)
+    id_f0_5 = _score_for_beta(id_m, 0.5)
+    scheme_f0_5 = _score_for_beta(scheme_m, 0.5)
+    title_f0_5 = _score_for_beta(title_m, 0.5)
+    flat_id_f0_5 = _score_for_beta(flat_id_m, 0.5)
 
-    funder_f0_5 = _f0_5_or_empty(funder_m)
-    id_f0_5 = _f0_5_or_empty(id_m)
-    scheme_f0_5 = _f0_5_or_empty(scheme_m)
-    title_f0_5 = _f0_5_or_empty(title_m)
-    flat_id_f0_5 = _f0_5_or_empty(flat_id_m)
+    funder_s = _score_for_beta(funder_m, beta)
+    id_s = _score_for_beta(id_m, beta)
+    scheme_s = _score_for_beta(scheme_m, beta)
+    title_s = _score_for_beta(title_m, beta)
+    flat_id_s = _score_for_beta(flat_id_m, beta)
+
+    # On negative examples (gold empty, pred non-empty), empty sub-fields should not
+    # grant free 1.0 credit when funders were hallucinated.
+    if len(gold_funders) == 0 and len(pred_funders) > 0:
+        if id_m.gold_count == 0 and id_m.pred_count == 0:
+            id_f0_5 = id_s = 0.0
+        if flat_id_m.gold_count == 0 and flat_id_m.pred_count == 0:
+            flat_id_f0_5 = flat_id_s = 0.0
 
     if len(gold_funders) > 0 or len(pred_funders) > 0:
-        active_score = funder_f0_5 * id_f0_5
+        active_f0_5 = funder_f0_5 * id_f0_5
+        active_s = funder_s * id_s
         if scheme_m.gold_count == 0 and scheme_m.pred_count == 0:
-            scheme_f0_5 = active_score
+            scheme_f0_5 = active_f0_5
+            scheme_s = active_s
         if title_m.gold_count == 0 and title_m.pred_count == 0:
-            title_f0_5 = active_score
+            title_f0_5 = active_f0_5
+            title_s = active_s
 
-    reward = (
-        w_funder * funder_f0_5
-        + w_id * id_f0_5
-        + flat_id_weight * flat_id_f0_5
-        + w_scheme * scheme_f0_5
-        + w_title * title_f0_5
+    eff_w_scheme = w_scheme if score_scheme else 0.0
+    eff_w_title = w_title if score_title else 0.0
+    owner_score = (
+        _shared_owner_set_score(gold_funders, pred_funders, funder_threshold, id_match_mode)
+        if owner_set_weight > 0.0
+        else None
+    )
+    eff_w_owner = owner_set_weight if owner_score is not None else 0.0
+
+    base_total = w_funder + w_id + flat_id_weight + w_scheme + w_title
+    active_total = w_funder + w_id + flat_id_weight + eff_w_scheme + eff_w_title + eff_w_owner
+    scale = (base_total / active_total) if active_total > 0.0 and active_total != base_total else 1.0
+
+    reward = scale * (
+        w_funder * funder_s
+        + w_id * id_s
+        + flat_id_weight * flat_id_s
+        + eff_w_scheme * scheme_s
+        + eff_w_title * title_s
+        + eff_w_owner * (owner_score or 0.0)
     )
 
     metrics = {
         "funder_f0_5": funder_f0_5,
+        "funder_f1": _score_for_beta(funder_m, 1.0),
         "funder_precision": funder_m.precision,
         "funder_recall": funder_m.recall,
         "award_id_f0_5": id_f0_5,
+        "award_id_f1": _score_for_beta(id_m, 1.0),
         "award_id_precision": id_m.precision,
         "award_id_recall": id_m.recall,
         "scheme_f0_5": scheme_f0_5,
+        "scheme_f1": scheme_m.f1,
+        "scheme_precision": scheme_m.precision,
+        "scheme_recall": scheme_m.recall,
+        "has_scheme": float(scheme_m.gold_count > 0 or scheme_m.pred_count > 0),
         "title_f0_5": title_f0_5,
+        "title_f1": title_m.f1,
+        "title_precision": title_m.precision,
+        "title_recall": title_m.recall,
+        "has_title": float(title_m.gold_count > 0 or title_m.pred_count > 0),
         "flat_award_id_f0_5": flat_id_f0_5,
         "association_gap": flat_id_f0_5 - id_f0_5,
     }
+    if owner_score is not None:
+        metrics["owner_set_score"] = owner_score
     return reward, metrics
 
 # ---------------------------------------------------------------------------
@@ -347,30 +475,50 @@ USER_TEMPLATE = "Extract funding information from the following statement:\n\n{f
 _CODE_BLOCK_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?\s*```", re.DOTALL)
 
 
-def extract_funders_from_text(text: str) -> List[Funder]:
-    """Parse model output text into a list of Funder objects.
+def extract_funders_with_status(text: str) -> tuple[List[Funder], bool]:
+    """Parse model output text into ``(funders, json_valid)``.
 
-    Handles: raw JSON list, {"funders": [...]}, markdown code blocks,
-    single funder dict. Returns [] on any parse failure.
+    Distinguishes a valid empty JSON array ``[]`` (``([], True)``) from
+    empty, truncated, or malformed text (``([], False)``) so RL never
+    rewards invalid JSON on negative examples.
     """
     if not text or not text.strip():
-        return []
+        return [], False
 
-    # Strip markdown code blocks if present
     m = _CODE_BLOCK_RE.search(text)
     candidate = m.group(1).strip() if m else text.strip()
 
     try:
         parsed = json.loads(candidate)
     except json.JSONDecodeError:
-        return []
+        return [], False
 
-    # {"funders": [...]} wrapper
-    if isinstance(parsed, dict) and "funders" in parsed:
-        return _ensure_funder_list(parsed["funders"])
+    if isinstance(parsed, dict):
+        if "funders" in parsed:
+            inner = parsed["funders"]
+            if not isinstance(inner, list) or any(not isinstance(item, dict) for item in inner):
+                return [], False
+            return _ensure_funder_list(inner), True
+        if "funder_name" in parsed or "awards" in parsed or "award_ids" in parsed:
+            return _ensure_funder_list(parsed), True
+        return [], False
 
-    # List of funders or single funder dict
-    return _ensure_funder_list(parsed)
+    if isinstance(parsed, list):
+        if any(not isinstance(item, dict) for item in parsed):
+            return [], False
+        return _ensure_funder_list(parsed), True
+
+    return [], False
+
+
+def extract_funders_from_text(text: str) -> List[Funder]:
+    """Parse model output text into a list of Funder objects.
+
+    Handles: raw JSON list, {"funders": [...]}, markdown code blocks,
+    single funder dict. Returns [] on any parse failure.
+    """
+    funders, _ = extract_funders_with_status(text)
+    return funders
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +537,10 @@ class FundingExtractionEnv(Env):
         weights: tuple = (0.50, 0.40, 0.0, 0.0),
         flat_id_weight: float = 0.10,
         soft_id_matching: bool = True,
+        beta: float = 0.5,
+        score_scheme: bool = True,
+        score_title: bool = True,
+        owner_set_weight: float = 0.0,
     ):
         self.renderer = renderer
         self.funding_statement = funding_statement
@@ -398,6 +550,10 @@ class FundingExtractionEnv(Env):
         self.weights = weights
         self.flat_id_weight = flat_id_weight
         self.soft_id_matching = soft_id_matching
+        self.beta = beta
+        self.score_scheme = score_scheme
+        self.score_title = score_title
+        self.owner_set_weight = owner_set_weight
 
     async def initial_observation(self) -> tuple[Observation, StopCondition]:
         messages = [
@@ -412,19 +568,23 @@ class FundingExtractionEnv(Env):
         message, parse_success = self.renderer.parse_response(action)
         content = renderers.get_text_content(message)
 
-        pred_funders = extract_funders_from_text(content)
-        format_valid = float(len(pred_funders) > 0 or not content.strip())
+        pred_funders, json_valid = extract_funders_with_status(content)
+        format_valid = float(json_valid)
 
-        if not pred_funders and self.gold_funders:
-            # Model produced nothing (or garbage) but should have extracted something
+        if not json_valid or (not pred_funders and self.gold_funders):
+            # Malformed JSON ALWAYS gets 0.0 (including on empty-gold negative examples).
             reward = 0.0
             n_gold_ids = sum(len(a.award_ids) for f in self.gold_funders for a in f.awards)
             metrics: Metrics = {
                 "format_valid": format_valid,
                 "funder_f0_5": 0.0,
+                "funder_f1": 0.0,
                 "award_id_f0_5": 0.0,
+                "award_id_f1": 0.0,
                 "scheme_f0_5": 0.0,
+                "scheme_f1": 0.0,
                 "title_f0_5": 0.0,
+                "title_f1": 0.0,
                 "flat_award_id_f0_5": 0.0,
                 "association_gap": 0.0,
                 "pred_id_count": 0.0,
@@ -440,6 +600,10 @@ class FundingExtractionEnv(Env):
                 weights=self.weights,
                 flat_id_weight=self.flat_id_weight,
                 soft_id_matching=self.soft_id_matching,
+                beta=self.beta,
+                score_scheme=self.score_scheme,
+                score_title=self.score_title,
+                owner_set_weight=self.owner_set_weight,
             )
             metrics["format_valid"] = format_valid
             # Hedging diagnostic: pred id count / gold id count per rollout.
@@ -503,6 +667,9 @@ class FundingRLDataset(RLDataset):
         weights: tuple = (0.50, 0.40, 0.0, 0.0),
         flat_id_weight: float = 0.10,
         soft_id_matching: bool = True,
+        beta: float = 0.5,
+        owner_set_weight: float = 0.0,
+        mask_optional_sources: tuple[str, ...] = (),
     ):
         self.data = data
         self.renderer = renderer
@@ -513,10 +680,17 @@ class FundingRLDataset(RLDataset):
         self.weights = weights
         self.flat_id_weight = flat_id_weight
         self.soft_id_matching = soft_id_matching
+        self.beta = beta
+        self.owner_set_weight = owner_set_weight
+        self.mask_optional_sources = frozenset(mask_optional_sources)
 
     def _make_group_builder(self, example: dict) -> FundingGroupBuilder:
         funding_statement = example["funding_statement"]
         gold_funders = _ensure_funder_list(example.get("funders", []))
+        source = example.get("source", "")
+        masked = source in self.mask_optional_sources
+        score_scheme = example.get("score_scheme", not masked)
+        score_title = example.get("score_title", not masked)
 
         thunk = partial(
             FundingExtractionEnv,
@@ -528,6 +702,10 @@ class FundingRLDataset(RLDataset):
             weights=self.weights,
             flat_id_weight=self.flat_id_weight,
             soft_id_matching=self.soft_id_matching,
+            beta=self.beta,
+            score_scheme=score_scheme,
+            score_title=score_title,
+            owner_set_weight=self.owner_set_weight,
         )
         return FundingGroupBuilder(env_thunk=thunk, num_envs=self.group_size)
 
@@ -544,6 +722,8 @@ class FundingRLDataset(RLDataset):
 # Dataset builder (chz-compatible for train.Config)
 # ---------------------------------------------------------------------------
 def _load_jsonl(path: str) -> list[dict]:
+    if not path:
+        return []
     with open(path, encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
 
@@ -566,12 +746,22 @@ if _HAS_TINKER:
         # Reward shaping — train path (delivered to the policy)
         w_funder: float = 0.50
         w_id_hier: float = 0.40
+        w_scheme: float = 0.0
+        w_title: float = 0.0
         flat_id_weight: float = 0.10
         soft_id_matching: bool = True
-        # Eval path keeps the historical binary definition so F0.5
-        # numbers remain apples-to-apples with prior runs.
+        reward_beta: float = 0.5
+        owner_set_weight: float = 0.0
+        mask_optional_sources: tuple[str, ...] = ()
+        # Eval path defaults to Funder + Award ID F0.5; callers may override weights or beta.
+        eval_w_funder: float = 0.50
+        eval_w_id_hier: float = 0.50
+        eval_w_scheme: float = 0.0
+        eval_w_title: float = 0.0
         eval_flat_id_weight: float = 0.0
         eval_soft_id_matching: bool = False
+        eval_reward_beta: float = 0.5
+        eval_owner_set_weight: float = 0.0
 
         async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
             train_data = _load_jsonl(self.train_path) + _load_jsonl(self.train_synthetic_path)
@@ -584,8 +774,8 @@ if _HAS_TINKER:
             renderer_name = self.renderer_name or model_info.get_recommended_renderer_name(self.model_name_for_tokenizer)
             renderer = get_renderer(renderer_name, tokenizer)
 
-            train_weights = (self.w_funder, self.w_id_hier, 0.0, 0.0)
-            eval_weights = (0.50, 0.50, 0.0, 0.0)  # historical default
+            train_weights = (self.w_funder, self.w_id_hier, self.w_scheme, self.w_title)
+            eval_weights = (self.eval_w_funder, self.eval_w_id_hier, self.eval_w_scheme, self.eval_w_title)
 
             train_ds = FundingRLDataset(
                 data=train_data,
@@ -597,6 +787,9 @@ if _HAS_TINKER:
                 weights=train_weights,
                 flat_id_weight=self.flat_id_weight,
                 soft_id_matching=self.soft_id_matching,
+                beta=self.reward_beta,
+                owner_set_weight=self.owner_set_weight,
+                mask_optional_sources=self.mask_optional_sources,
             )
             eval_ds = FundingRLDataset(
                 data=eval_data,
@@ -608,6 +801,9 @@ if _HAS_TINKER:
                 weights=eval_weights,
                 flat_id_weight=self.eval_flat_id_weight,
                 soft_id_matching=self.eval_soft_id_matching,
+                beta=self.eval_reward_beta,
+                owner_set_weight=self.eval_owner_set_weight,
+                mask_optional_sources=self.mask_optional_sources,
             )
 
             logger.info("Funding RL dataset: %d train, %d eval examples", len(train_data), len(eval_data))

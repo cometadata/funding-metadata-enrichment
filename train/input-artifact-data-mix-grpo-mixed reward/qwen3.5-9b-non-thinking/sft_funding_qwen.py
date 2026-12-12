@@ -34,13 +34,50 @@ logger = logging.getLogger(__name__)
 from funding_reward import SYSTEM_PROMPT, USER_TEMPLATE
 
 
+class FullCoverageDataset(SupervisedDatasetFromHFDataset):
+    """Keep the last, possibly partial, batch of an explicitly partitioned dataset."""
+
+    def __len__(self):
+        return (len(self.hf_dataset) + self.batch_size - 1) // self.batch_size
+
+    def get_batch(self, index):
+        start = index * self.batch_size
+        stop = min(start + self.batch_size, len(self.shuffle_dataset))
+        return [self.map_fn(row) for row in self.shuffle_dataset.select(range(start, stop))]
+
+
 def _load_jsonl(path: str) -> list[dict]:
+    if not path:
+        return []
     with open(path, encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def _example_to_messages(example: dict) -> list[dict]:
-    completion = json.dumps(example.get("funders", []), indent=2, ensure_ascii=False)
+def canonicalize_funders(funders: list) -> list[dict]:
+    """Normalize funder/award key order to match SYSTEM_PROMPT across all sources."""
+    out: list[dict] = []
+    for f in funders or []:
+        if not isinstance(f, dict):
+            continue
+        awards = []
+        for a in f.get("awards") or []:
+            if not isinstance(a, dict):
+                continue
+            awards.append({
+                "award_ids": list(a.get("award_ids") or []),
+                "funding_scheme": list(a.get("funding_scheme") or []),
+                "award_title": list(a.get("award_title") or []),
+            })
+        out.append({"funder_name": f.get("funder_name"), "awards": awards})
+    return out
+
+
+def _example_to_messages(example: dict, *, compact_json: bool = False, canonical_keys: bool = False) -> list[dict]:
+    funders = canonicalize_funders(example.get("funders", [])) if canonical_keys else example.get("funders", [])
+    if compact_json:
+        completion = json.dumps(funders, separators=(",", ":"), ensure_ascii=False)
+    else:
+        completion = json.dumps(funders, indent=2, ensure_ascii=False)
 
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -56,6 +93,9 @@ class FundingSFTDatasetBuilder(SupervisedDatasetBuilder):
     train_path: str = "funding_data/data/sft/train.jsonl"
     synthetic_path: str = "funding_data/data/sft/synthetic.jsonl"
     synthetic_upsample: int = 2
+    eval_path: str | None = None
+    compact_json: bool = False
+    canonical_keys: bool = False
     max_length: int = 4096
     batch_size: int = 128
     eval_fraction: float = 0.1
@@ -67,7 +107,7 @@ class FundingSFTDatasetBuilder(SupervisedDatasetBuilder):
         renderer = renderers_module.get_renderer(renderer_name, tokenizer)
 
         train_data = _load_jsonl(self.train_path)
-        synthetic_data = _load_jsonl(self.synthetic_path)
+        synthetic_data = _load_jsonl(self.synthetic_path) if self.synthetic_upsample > 0 else []
         logger.info(
             "Loaded %d train + %d synthetic examples (upsample %dx → %d synthetic)",
             len(train_data),
@@ -80,11 +120,21 @@ class FundingSFTDatasetBuilder(SupervisedDatasetBuilder):
         rng = random.Random(self.seed)
         rng.shuffle(data)
 
-        conversations = [{"messages": _example_to_messages(ex)} for ex in data]
+        conversations = [
+            {"messages": _example_to_messages(ex, compact_json=self.compact_json, canonical_keys=self.canonical_keys)}
+            for ex in data
+        ]
 
-        split = int(len(conversations) * (1 - self.eval_fraction))
-        train_convos = conversations[:split]
-        eval_convos = conversations[split:]
+        if self.eval_path:
+            train_convos = conversations
+            eval_convos = [
+                {"messages": _example_to_messages(ex, compact_json=self.compact_json, canonical_keys=self.canonical_keys)}
+                for ex in _load_jsonl(self.eval_path)
+            ]
+        else:
+            split = int(len(conversations) * (1 - self.eval_fraction))
+            train_convos = conversations[:split]
+            eval_convos = conversations[split:]
 
         logger.info("SFT dataset: %d train, %d eval examples", len(train_convos), len(eval_convos))
 
@@ -99,8 +149,9 @@ class FundingSFTDatasetBuilder(SupervisedDatasetBuilder):
                 TrainOnWhat.LAST_ASSISTANT_MESSAGE,
             )
 
-        train_ds = SupervisedDatasetFromHFDataset(train_hf, self.batch_size, map_fn=map_fn)
-        eval_ds = SupervisedDatasetFromHFDataset(eval_hf, self.batch_size, map_fn=map_fn)
+        dataset_type = FullCoverageDataset if self.eval_path else SupervisedDatasetFromHFDataset
+        train_ds = dataset_type(train_hf, self.batch_size, map_fn=map_fn)
+        eval_ds = dataset_type(eval_hf, self.batch_size, map_fn=map_fn)
 
         return train_ds, eval_ds
 
@@ -119,6 +170,9 @@ class CLIConfig:
     train_path: str = "funding_data/data/sft/train.jsonl"
     synthetic_path: str = "funding_data/data/sft/synthetic.jsonl"
     synthetic_upsample: int = 2
+    eval_path: str | None = None
+    compact_json: bool = False
+    canonical_keys: bool = False
     eval_fraction: float = 0.1
     seed: int = 42
 
@@ -144,6 +198,9 @@ def build_train_config(cli: CLIConfig) -> train.Config:
         train_path=cli.train_path,
         synthetic_path=cli.synthetic_path,
         synthetic_upsample=cli.synthetic_upsample,
+        eval_path=cli.eval_path,
+        compact_json=cli.compact_json,
+        canonical_keys=cli.canonical_keys,
         max_length=cli.max_length,
         batch_size=cli.batch_size,
         eval_fraction=cli.eval_fraction,
